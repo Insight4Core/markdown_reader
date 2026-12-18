@@ -4,7 +4,7 @@
   <p><strong>A calm, local-first Markdown reader for notes, technical docs, and AI-generated drafts.</strong></p>
   <p><strong>English</strong> · <a href="./README_zh-CN.md">简体中文</a></p>
   <p><a href="https://insight4core.github.io/markdown_reader/en/">Website</a> · <a href="https://github.com/Insight4Core/markdown_reader/releases/latest">Download</a></p>
-  <p><a href="./docs/RELEASE_NOTES_v0.11.0.md">What's new in 0.11.0</a></p>
+  <p><a href="./docs/RELEASE_NOTES_v0.12.0.md">What's new in 0.12.0</a></p>
 </div>
 
 ## Why Pyrus
