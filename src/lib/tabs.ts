@@ -25,6 +25,24 @@ export interface TabSet {
 /** Saved history per tab is capped so the settings file stays small. */
 export const HISTORY_LIMIT = 30;
 export const TAB_LIMIT = 30;
+export const TAB_UNDO_LIMIT = 10;
+
+export interface BatchCloseResult {
+  next: TabSet;
+  closedCount: number;
+}
+
+export interface TabBatchAvailability {
+  canCloseOther: boolean;
+  canCloseLeft: boolean;
+  canCloseRight: boolean;
+  canCloseAll: boolean;
+}
+
+export interface TabUndoEntry {
+  snapshot: TabSet;
+  closedCount: number;
+}
 
 export function createTab(id: string, path = '', position = 0): ReaderTab {
   return { id, history: [{ path, position, fromEcho: false }], index: 0 };
@@ -107,4 +125,114 @@ export function restoreTabs(raw: unknown): TabSet | null {
   if (clean.length === 0) return null;
   const active = typeof activeId === 'string' && seen.has(activeId) ? activeId : clean[0].id;
   return { tabs: clean, activeId: active };
+}
+
+/** Which batch close actions are meaningful relative to `targetId`. */
+export function tabBatchAvailability(tabs: ReaderTab[], targetId: string): TabBatchAvailability {
+  const index = tabs.findIndex(tab => tab.id === targetId);
+  const canCloseAll = tabs.length > 1 || (tabs.length === 1 && Boolean(tabPath(tabs[0])));
+  if (index === -1) {
+    return { canCloseOther: false, canCloseLeft: false, canCloseRight: false, canCloseAll };
+  }
+  return {
+    canCloseOther: tabs.length > 1,
+    canCloseLeft: index > 0,
+    canCloseRight: index < tabs.length - 1,
+    canCloseAll,
+  };
+}
+
+/** Keep only `targetId` and make it active. */
+export function closeOtherTabs(set: TabSet, targetId: string): BatchCloseResult {
+  const target = set.tabs.find(tab => tab.id === targetId);
+  if (!target || set.tabs.length <= 1) return { next: set, closedCount: 0 };
+  return {
+    next: { tabs: [target], activeId: target.id },
+    closedCount: set.tabs.length - 1,
+  };
+}
+
+/** Close every tab after `targetId`. Keep the current active tab if it survives; otherwise activate `targetId`. */
+export function closeTabsToRight(set: TabSet, targetId: string): BatchCloseResult {
+  const index = set.tabs.findIndex(tab => tab.id === targetId);
+  if (index === -1 || index >= set.tabs.length - 1) return { next: set, closedCount: 0 };
+  const remaining = set.tabs.slice(0, index + 1);
+  const activeSurvives = remaining.some(tab => tab.id === set.activeId);
+  return {
+    next: { tabs: remaining, activeId: activeSurvives ? set.activeId : targetId },
+    closedCount: set.tabs.length - 1 - index,
+  };
+}
+
+/** Close every tab before `targetId`. Keep the current active tab if it survives; otherwise activate `targetId`. */
+export function closeTabsToLeft(set: TabSet, targetId: string): BatchCloseResult {
+  const index = set.tabs.findIndex(tab => tab.id === targetId);
+  if (index <= 0) return { next: set, closedCount: 0 };
+  const remaining = set.tabs.slice(index);
+  const activeSurvives = remaining.some(tab => tab.id === set.activeId);
+  return {
+    next: { tabs: remaining, activeId: activeSurvives ? set.activeId : targetId },
+    closedCount: index,
+  };
+}
+
+/** Reset to a single fresh home tab without closing the window. */
+export function closeAllTabs(set: TabSet, freshTabId: string): BatchCloseResult {
+  if (set.tabs.length === 0) return { next: set, closedCount: 0 };
+  if (set.tabs.length === 1 && !tabPath(set.tabs[0])) return { next: set, closedCount: 0 };
+  const fresh = createTab(freshTabId);
+  return {
+    next: { tabs: [fresh], activeId: fresh.id },
+    closedCount: set.tabs.length,
+  };
+}
+
+/** Deep-copy a TabSet so later navigation cannot mutate saved undo snapshots. */
+export function cloneTabSet(set: TabSet): TabSet {
+  return {
+    activeId: set.activeId,
+    tabs: set.tabs.map(tab => ({
+      id: tab.id,
+      index: tab.index,
+      history: tab.history.map(visit => ({ ...visit })),
+    })),
+  };
+}
+
+export function pushTabUndo(
+  stack: TabUndoEntry[],
+  snapshot: TabSet,
+  closedCount: number,
+  limit = TAB_UNDO_LIMIT,
+): TabUndoEntry[] {
+  if (closedCount <= 0 || snapshot.tabs.length === 0) return stack;
+  const next = [...stack, { snapshot: cloneTabSet(snapshot), closedCount }];
+  const cap = Math.max(1, limit);
+  return next.length > cap ? next.slice(next.length - cap) : next;
+}
+
+export function popTabUndo(stack: TabUndoEntry[]): { entry: TabUndoEntry | null; stack: TabUndoEntry[] } {
+  if (stack.length === 0) return { entry: null, stack };
+  return {
+    entry: stack[stack.length - 1],
+    stack: stack.slice(0, -1),
+  };
+}
+
+/** Keep a floating context menu fully inside the viewport. */
+export function clampMenuPosition(
+  x: number,
+  y: number,
+  menuWidth: number,
+  menuHeight: number,
+  viewportWidth: number,
+  viewportHeight: number,
+  margin = 8,
+): { x: number; y: number } {
+  const maxX = Math.max(margin, viewportWidth - menuWidth - margin);
+  const maxY = Math.max(margin, viewportHeight - menuHeight - margin);
+  return {
+    x: Math.round(Math.min(Math.max(x, margin), maxX)),
+    y: Math.round(Math.min(Math.max(y, margin), maxY)),
+  };
 }

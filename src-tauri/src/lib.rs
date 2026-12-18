@@ -55,6 +55,85 @@ struct CachedDocument {
 }
 
 static KNOWLEDGE_CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedDocument>>> = OnceLock::new();
+/// Pending files passed from the OS before the webview listener is ready: `(frontend_ready, queue)`.
+static PENDING_OPEN_FILES: OnceLock<Mutex<(bool, Vec<String>)>> = OnceLock::new();
+
+fn is_markdown_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(), "md" | "markdown" | "mdx"))
+}
+
+fn decode_os_file_arg(raw: &str, cwd: Option<&str>) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.starts_with("--") {
+        return None;
+    }
+    let path = if trimmed.starts_with("file://") {
+        tauri::Url::parse(trimmed)
+            .ok()
+            .and_then(|url| url.to_file_path().ok())?
+    } else {
+        let candidate = PathBuf::from(trimmed);
+        if candidate.is_absolute() {
+            candidate
+        } else if let Some(dir) = cwd.filter(|value| !value.trim().is_empty()) {
+            PathBuf::from(dir).join(candidate)
+        } else {
+            candidate
+        }
+    };
+    is_markdown_extension(&path).then(|| path.to_string_lossy().to_string())
+}
+
+fn extract_open_file_args(args: &[String], cwd: Option<&str>) -> Vec<String> {
+    args.iter()
+        .skip(1)
+        .filter_map(|arg| decode_os_file_arg(arg, cwd))
+        .collect()
+}
+
+fn focus_main_window<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
+    use tauri::Manager;
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
+}
+
+fn deliver_open_files<R: tauri::Runtime>(app: &tauri::AppHandle<R>, paths: Vec<String>) {
+    use tauri::Emitter;
+    if paths.is_empty() {
+        return;
+    }
+    let state = PENDING_OPEN_FILES.get_or_init(|| Mutex::new((false, Vec::new())));
+    let ready = if let Ok(mut guard) = state.lock() {
+        if guard.0 {
+            true
+        } else {
+            guard.1.extend(paths.clone());
+            false
+        }
+    } else {
+        true
+    };
+    if ready {
+        let _ = app.emit("sys-open-file", paths);
+    }
+    focus_main_window(app);
+}
+
+#[tauri::command]
+fn drain_pending_open_files() -> Vec<String> {
+    let state = PENDING_OPEN_FILES.get_or_init(|| Mutex::new((false, Vec::new())));
+    if let Ok(mut guard) = state.lock() {
+        guard.0 = true;
+        std::mem::take(&mut guard.1)
+    } else {
+        Vec::new()
+    }
+}
 
 fn is_cjk(character: char) -> bool {
     matches!(character,
@@ -909,6 +988,7 @@ fn macos_menu<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> tauri::Result<tau
         true,
         &[
             &MenuItem::with_id(app, MENU_NEW_TAB, "New Tab", true, Some("CmdOrCtrl+T"))?,
+            &MenuItem::with_id(app, MENU_REOPEN_TAB, "Reopen Closed Tab", true, Some("CmdOrCtrl+Shift+T"))?,
             &MenuItem::with_id(app, MENU_CLOSE_TAB, "Close Tab", true, Some("CmdOrCtrl+W"))?,
             &PredefinedMenuItem::separator(app)?,
             &MenuItem::with_id(app, MENU_CLOSE_WINDOW, "Close Window", true, Some("CmdOrCtrl+Shift+W"))?,
@@ -945,6 +1025,8 @@ fn macos_menu<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> tauri::Result<tau
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 const MENU_NEW_TAB: &str = "new-tab";
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const MENU_REOPEN_TAB: &str = "reopen-tab";
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 const MENU_CLOSE_TAB: &str = "close-tab";
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 const MENU_CLOSE_WINDOW: &str = "close-window";
@@ -952,12 +1034,21 @@ const MENU_CLOSE_WINDOW: &str = "close-window";
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let builder = tauri::Builder::default();
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    let builder = builder.plugin(tauri_plugin_single_instance::init(|app, args, cwd| {
+        let paths = extract_open_file_args(&args, Some(&cwd));
+        deliver_open_files(app, paths);
+        focus_main_window(app);
+    }));
     #[cfg(target_os = "macos")]
     let builder = builder.menu(macos_menu).on_menu_event(|app, event| {
         use tauri::{Emitter, Manager};
         match event.id().as_ref() {
             MENU_NEW_TAB => {
                 let _ = app.emit("menu://new-tab", ());
+            }
+            MENU_REOPEN_TAB => {
+                let _ = app.emit("menu://reopen-tab", ());
             }
             MENU_CLOSE_TAB => {
                 let _ = app.emit("menu://close-tab", ());
@@ -973,17 +1064,12 @@ pub fn run() {
     builder
         .setup(|app| {
             let args: Vec<String> = std::env::args().collect();
-            if args.len() > 1 {
-                let possible_path = &args[1];
-                if !possible_path.starts_with("--") {
-                    use tauri::Emitter;
-                    let path_clone = possible_path.clone();
-                    let app_handle = app.handle().clone();
-                    tauri::async_runtime::spawn(async move {
-                        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
-                        let _ = app_handle.emit("sys-open-file", path_clone);
-                    });
-                }
+            let cwd = std::env::current_dir()
+                .ok()
+                .map(|dir| dir.to_string_lossy().to_string());
+            let paths = extract_open_file_args(&args, cwd.as_deref());
+            if !paths.is_empty() {
+                deliver_open_files(app.handle(), paths);
             }
             Ok(())
         })
@@ -1001,27 +1087,25 @@ pub fn run() {
             recent_markdown_changes,
             open_file_externally,
             reveal_file_in_manager,
+            drain_pending_open_files,
             print_document
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
         .run(|app_handle, event| {
             // `RunEvent::Opened` is only exposed by Tauri on macOS. Other
-            // desktop platforms receive file paths through launch arguments,
-            // which are handled in `setup` above.
+            // desktop platforms receive file paths through launch arguments
+            // and `tauri-plugin-single-instance`.
             #[cfg(target_os = "macos")]
             {
-                use tauri::Emitter;
-
                 if let tauri::RunEvent::Opened { urls } = event {
-                    if let Some(url) = urls.first() {
-                        let path = url.path().to_string();
-                        let app_h = app_handle.clone();
-                        tauri::async_runtime::spawn(async move {
-                            tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
-                            let _ = app_h.emit("sys-open-file", path);
-                        });
-                    }
+                    let paths: Vec<String> = urls
+                        .iter()
+                        .filter_map(|url| url.to_file_path().ok())
+                        .filter(|path| is_markdown_extension(path))
+                        .map(|path| path.to_string_lossy().to_string())
+                        .collect();
+                    deliver_open_files(app_handle, paths);
                 }
             }
 
@@ -1207,5 +1291,26 @@ mod tests {
         assert_eq!(macos_editor_app_alias("nonexistent-editor"), None);
 
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn extract_open_file_args_decodes_urls_resolves_relative_and_filters_flags() {
+        let args = vec![
+            "/Applications/Pyrus.app/Contents/MacOS/Pyrus".to_string(),
+            "--devtools".to_string(),
+            "notes/hello.md".to_string(),
+            "file:///tmp/my%20note%20%E4%B8%AD%E6%96%87.markdown".to_string(),
+            "/tmp/ignore.txt".to_string(),
+            "/tmp/guide.MDX".to_string(),
+        ];
+        let extracted = extract_open_file_args(&args, Some("/workspace"));
+        assert_eq!(
+            extracted,
+            vec![
+                "/workspace/notes/hello.md".to_string(),
+                "/tmp/my note 中文.markdown".to_string(),
+                "/tmp/guide.MDX".to_string(),
+            ]
+        );
     }
 }

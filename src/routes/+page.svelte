@@ -8,7 +8,28 @@
   import { resolveLocale } from '$lib/locale';
   import { articleHtmlForClipboard } from '$lib/export-document';
   import { renderMermaidDiagrams } from '$lib/mermaid-diagrams';
-  import { createTab, tabPath, findTabShowing, insertAfter, closeTab, cycleTab, tabByNumber, trimHistory, restoreTabs, type ReaderTab } from '$lib/tabs';
+  import {
+    createTab,
+    tabPath,
+    findTabShowing,
+    insertAfter,
+    closeTab,
+    cycleTab,
+    tabByNumber,
+    trimHistory,
+    restoreTabs,
+    tabBatchAvailability,
+    closeOtherTabs,
+    closeTabsToRight,
+    closeTabsToLeft,
+    closeAllTabs,
+    cloneTabSet,
+    pushTabUndo,
+    popTabUndo,
+    type ReaderTab,
+    type TabSet,
+    type TabUndoEntry,
+  } from '$lib/tabs';
   import { writeHtml, writeText as writeClipboardText } from '@tauri-apps/plugin-clipboard-manager';
   import { check } from '@tauri-apps/plugin-updater';
   import { relaunch } from '@tauri-apps/plugin-process';
@@ -28,6 +49,7 @@
   import FindBar from '$lib/components/FindBar.svelte';
   import MediaLightbox, { type LightboxItem } from '$lib/components/MediaLightbox.svelte';
   import WorkspaceSwitcher from '$lib/components/WorkspaceSwitcher.svelte';
+  import TabContextMenu from '$lib/components/TabContextMenu.svelte';
   import '@/style/index.less';
 
   onMount(() => {
@@ -45,22 +67,23 @@
     const recentChangesTimer = window.setInterval(refreshRecentChanges, RECENT_CHANGES_POLL_MS);
     window.addEventListener('focus', refreshRecentChanges);
     if ('__TAURI_INTERNALS__' in window) {
-      unlistenPromise = listen('sys-open-file', (event) => {
-        const path = event.payload as string;
-        if (path && typeof path === 'string') {
-          let cleanPath = path;
-          // Handle macOS file:// URLs if necessary
-          if (cleanPath.startsWith('file://')) {
-            cleanPath = decodeURIComponent(cleanPath.slice(7));
-          }
-          console.log("Received file from OS:", cleanPath);
-          // Keep the note being read; a file opened from Finder/Explorer gets its own tab.
-          if (filePath) void openInNewTab(cleanPath, { standalone: !isWorkspaceFile(cleanPath) });
-          else void openSpecificFile(cleanPath, { standalone: !isWorkspaceFile(cleanPath) });
+      unlistenPromise = listen<string | string[]>('sys-open-file', (event) => {
+        const payload = event.payload;
+        const incoming = Array.isArray(payload) ? payload : typeof payload === 'string' ? [payload] : [];
+        if (incoming.length > 0) {
+          void openIncomingMarkdownPaths(incoming);
         }
       });
+      void invoke<string[]>('drain_pending_open_files')
+        .then(pending => {
+          if (Array.isArray(pending) && pending.length > 0) {
+            void openIncomingMarkdownPaths(pending);
+          }
+        })
+        .catch(() => {});
       menuUnlisteners.push(
         listen('menu://new-tab', () => void openHomeTab()),
+        listen('menu://reopen-tab', () => void reopenClosedTabs()),
         listen('menu://close-tab', () => void closeTabById())
       );
       getCurrentWindow().onDragDropEvent((event) => {
@@ -92,10 +115,11 @@
           toggleSidebar();
         }
       }
-      if ((event.metaKey || event.ctrlKey) && !event.altKey && !globalSearchOpen && !newWorkspaceOpen) {
+      if ((event.metaKey || event.ctrlKey) && !event.altKey && !globalSearchOpen && !newWorkspaceOpen && !lightboxItem) {
         const key = event.key.toLowerCase();
-        // On macOS ⌘T/⌘W come from the File menu (the menu sees them before the page does).
+        // On macOS ⌘T/⇧⌘T/⌘W come from the File menu (the menu sees them before the page does).
         if (!isMac && !event.shiftKey && key === 't') { event.preventDefault(); void openHomeTab(); }
+        else if (!isMac && !editing && event.shiftKey && (key === 't' || event.code === 'KeyT')) { event.preventDefault(); void reopenClosedTabs(); }
         else if (!isMac && !event.shiftKey && key === 'w') { event.preventDefault(); void closeTabById(); }
         else if (/^[1-9]$/.test(event.key) && tabs.length > 1) {
           const id = tabByNumber(displayTabs, Number(event.key));
@@ -131,10 +155,11 @@
           newWorkspaceOpen = false;
         } else if (drawerOpen) {
           drawerOpen = false;
-        } else if (exportMenuOpen || externalMenuOpen || workspaceSwitcherOpen) {
+        } else if (exportMenuOpen || externalMenuOpen || workspaceSwitcherOpen || tabMenu) {
           exportMenuOpen = false;
           externalMenuOpen = false;
           workspaceSwitcherOpen = false;
+          tabMenu = null;
         } else if (findBarOpen) {
           closeFindBar();
         }
@@ -146,8 +171,12 @@
       if (exportMenuOpen && !target?.closest?.('.export-menu')) exportMenuOpen = false;
       if (externalMenuOpen && !target?.closest?.('.external-menu')) externalMenuOpen = false;
       if (workspaceSwitcherOpen && !target?.closest?.('.workspace-switcher')) workspaceSwitcherOpen = false;
+      if (tabMenu && !target?.closest?.('.tab-context-menu') && !target?.closest?.('.tab-strip__more')) tabMenu = null;
     };
+    const closeTabMenuOnWindowChange = () => { if (tabMenu) tabMenu = null; };
     window.addEventListener('click', closeMenusOnOutsideClick);
+    window.addEventListener('blur', closeTabMenuOnWindowChange);
+    window.addEventListener('resize', closeTabMenuOnWindowChange);
     requestAnimationFrame(() => {
       const readingBody = document.querySelector('.md-reader__body');
       if (!readingBody || typeof ResizeObserver === 'undefined') return;
@@ -165,6 +194,8 @@
       document.removeEventListener('click', handleMarkdownClick, true);
       window.removeEventListener('keydown', handleGlobalShortcut);
       window.removeEventListener('click', closeMenusOnOutsideClick);
+      window.removeEventListener('blur', closeTabMenuOnWindowChange);
+      window.removeEventListener('resize', closeTabMenuOnWindowChange);
       if (findTimer) clearTimeout(findTimer);
       window.clearInterval(dayRefreshTimer);
       window.clearInterval(recentChangesTimer);
@@ -188,8 +219,11 @@
   let activeTabId = $state('');
   let tabsByWorkspace = $state<Record<string, { tabs: ReaderTab[]; activeId: string }>>({});
   let tabsDiscovered = $state(false);
+  let tabUndoStack = $state<TabUndoEntry[]>([]);
+  let tabMenu = $state<{ targetId: string; x: number; y: number; showCloseSingle: boolean } | null>(null);
   let tabSequence = 0;
   let displayTabs = $derived(tabs.map(tab => tab.id === activeTabId ? { ...tab, history: readingHistory, index: readingHistoryIndex } : tab));
+  let tabMenuAvailability = $derived(tabMenu ? tabBatchAvailability(displayTabs, tabMenu.targetId) : { canCloseOther: false, canCloseLeft: false, canCloseRight: false, canCloseAll: false });
   const isMac = typeof navigator !== 'undefined' && /Mac/i.test(navigator.platform || navigator.userAgent);
   const isWindows = typeof navigator !== 'undefined' && /Win/i.test(navigator.platform || navigator.userAgent);
   let navigating = $state(false);
@@ -332,6 +366,7 @@
   let globalSearchRetry = $state(0);
   let searchReturnFocus: HTMLElement | null = null;
   let toastMessage = $state('');
+  let toastAction = $state<{ label: string; onClick: () => void } | null>(null);
   let toastTimer: ReturnType<typeof setTimeout> | null = null;
   let newWorkspaceOpen = $state(false);
   let newWorkspaceName = $state('My Knowledge Base');
@@ -893,6 +928,8 @@
 
   async function activateWorkspaceFolder(path: string) {
     tabsForStore();
+    tabUndoStack = [];
+    tabMenu = null;
     resetWorkspaceReadingState();
     recentChanges = [];
     folderPath = path;
@@ -1077,10 +1114,36 @@
     showToast(t('workspace.file_removed'));
   }
 
+  function cleanIncomingPath(raw: string): string {
+    let clean = raw.trim();
+    if (clean.startsWith('file://')) {
+      try {
+        clean = decodeURIComponent(clean.slice(7));
+      } catch {
+        clean = clean.slice(7);
+      }
+    }
+    return clean;
+  }
+
+  async function openIncomingMarkdownPaths(paths: string[]) {
+    const markdownPaths = paths
+      .map(cleanIncomingPath)
+      .filter(path => Boolean(path) && isMarkdownPath(path));
+    for (const path of markdownPaths) {
+      const standalone = !isWorkspaceFile(path);
+      if (filePath) {
+        await openInNewTab(path, { standalone });
+      } else {
+        await openSpecificFile(path, { standalone });
+      }
+    }
+  }
+
   async function handleDroppedPaths(paths: string[]) {
-    const markdownPath = paths.find(isMarkdownPath);
-    if (markdownPath) {
-      await openSpecificFile(markdownPath, { standalone: !isWorkspaceFile(markdownPath) });
+    const markdownPaths = paths.map(cleanIncomingPath).filter(isMarkdownPath);
+    if (markdownPaths.length > 0) {
+      await openIncomingMarkdownPaths(markdownPaths);
       return;
     }
     const folder = paths[0];
@@ -1348,14 +1411,121 @@
     await showTab(tab);
   }
 
+  function captureLiveTabSet(): TabSet {
+    ensureTabs();
+    const liveTabs = displayTabs.map(tab => {
+      const copy = $state.snapshot(tab) as ReaderTab;
+      if (tab.id === activeTabId && !navigating) {
+        copy.history[copy.index] = { ...copy.history[copy.index], position: Math.round(window.scrollY) };
+      }
+      return copy;
+    });
+    return cloneTabSet({ tabs: liveTabs, activeId: activeTabId });
+  }
+
+  function closeTabMenu() {
+    tabMenu = null;
+  }
+
+  function openTabContextMenu(event: MouseEvent, targetId: string) {
+    event.preventDefault();
+    event.stopPropagation();
+    exportMenuOpen = false;
+    externalMenuOpen = false;
+    workspaceSwitcherOpen = false;
+    tabMenu = { targetId, x: event.clientX, y: event.clientY, showCloseSingle: true };
+  }
+
+  function openTabOverflowMenu(event: MouseEvent) {
+    event.stopPropagation();
+    if (tabMenu && !tabMenu.showCloseSingle) {
+      tabMenu = null;
+      return;
+    }
+    exportMenuOpen = false;
+    externalMenuOpen = false;
+    workspaceSwitcherOpen = false;
+    const rect = (event.currentTarget as HTMLElement).getBoundingClientRect();
+    tabMenu = { targetId: activeTabId, x: rect.right - 236, y: rect.bottom + 6, showCloseSingle: false };
+  }
+
+  function batchCloseToastMessage(kind: 'other' | 'left' | 'right' | 'all', closedCount: number) {
+    if (kind === 'all') {
+      return `${t('tabs.closed_all_prefix')}${closedCount}${t('tabs.closed_all_suffix')}`;
+    }
+    if (i18nState.locale === 'en' && closedCount === 1) {
+      return t('tabs.closed_one');
+    }
+    return `${t('tabs.closed_prefix')}${closedCount}${t('tabs.closed_suffix')}`;
+  }
+
+  async function applyBatchClose(kind: 'other' | 'left' | 'right' | 'all', targetId = activeTabId) {
+    tabMenu = null;
+    if (navigating) return;
+    const before = captureLiveTabSet();
+    const result = kind === 'other'
+      ? closeOtherTabs(before, targetId)
+      : kind === 'right'
+        ? closeTabsToRight(before, targetId)
+        : kind === 'left'
+          ? closeTabsToLeft(before, targetId)
+          : closeAllTabs(before, nextTabId());
+    if (result.closedCount === 0) return;
+
+    const activeBefore = before.tabs.find(tab => tab.id === before.activeId);
+    const activeAfter = result.next.tabs.find(tab => tab.id === result.next.activeId);
+    const stayOnSameTab = Boolean(
+      activeBefore
+      && activeAfter
+      && before.activeId === result.next.activeId
+      && tabPath(activeBefore) === tabPath(activeAfter)
+    );
+
+    tabUndoStack = pushTabUndo(tabUndoStack, before, result.closedCount);
+    if (!stayOnSameTab) saveReadingProgress();
+    tabs = result.next.tabs;
+    if (stayOnSameTab) {
+      void syncStore();
+    } else if (activeAfter) {
+      await showTab(activeAfter);
+    }
+
+    showToast(batchCloseToastMessage(kind, result.closedCount), {
+      durationMs: 5000,
+      action: {
+        label: t('tabs.undo'),
+        onClick: () => void reopenClosedTabs(),
+      },
+    });
+  }
+
+  async function reopenClosedTabs() {
+    tabMenu = null;
+    if (navigating || tabUndoStack.length === 0) return;
+    const popped = popTabUndo(tabUndoStack);
+    if (!popped.entry) return;
+    tabUndoStack = popped.stack;
+    clearToast();
+    const restored = cloneTabSet(popped.entry.snapshot);
+    tabs = restored.tabs;
+    const active = restored.tabs.find(tab => tab.id === restored.activeId) || restored.tabs[0];
+    if (active) await showTab(active);
+  }
+
   async function closeTabById(id = activeTabId) {
+    tabMenu = null;
     if (navigating) return;
     ensureTabs();
     if (tabs.length <= 1) {
       // The last tab stays and goes back to the knowledge home.
-      if (filePath) openWorkspaceHome();
+      if (filePath) {
+        tabUndoStack = pushTabUndo(tabUndoStack, captureLiveTabSet(), 1);
+        openWorkspaceHome();
+      }
       return;
     }
+    const before = captureLiveTabSet();
+    tabUndoStack = pushTabUndo(tabUndoStack, before, 1);
     if (id !== activeTabId) {
       tabs = closeTab({ tabs, activeId: activeTabId }, id).tabs;
       void syncStore();
@@ -1408,10 +1578,24 @@
     return (path.split(/[/\\]/).pop() || path).replace(/\.(md|markdown|mdx)$/i, '');
   }
 
-  function showToast(message: string) {
+  function clearToast() {
+    toastMessage = '';
+    toastAction = null;
+    if (toastTimer) {
+      clearTimeout(toastTimer);
+      toastTimer = null;
+    }
+  }
+
+  function showToast(message: string, options: { durationMs?: number; action?: { label: string; onClick: () => void } } = {}) {
     toastMessage = message;
+    toastAction = options.action ?? null;
     if (toastTimer) clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => toastMessage = '', 2300);
+    toastTimer = setTimeout(() => {
+      toastMessage = '';
+      toastAction = null;
+      toastTimer = null;
+    }, options.durationMs ?? 2300);
   }
 
   function rememberCurrentVisit() {
@@ -2113,6 +2297,8 @@
     saveReadingProgress();
     resetReadingHistory();
     startFreshTabs();
+    tabUndoStack = [];
+    tabMenu = null;
     closeFindBar(false);
     lightboxItem = null;
     externalMenuOpen = false;
@@ -2443,15 +2629,21 @@
     {#if folderPath || filePath}
     {#if displayTabs.length > 1}
       <div class="tab-strip" role="tablist" aria-label={t('tabs.label')}>
-        {#each displayTabs as tab (tab.id)}
-          <div class="tab-strip__tab" class:tab-strip__tab--active={tab.id === activeTabId}>
-            <button role="tab" aria-selected={tab.id === activeTabId} title={tabPath(tab) || tabTitle(tab)} onclick={() => activateTab(tab.id)} onauxclick={(event) => { if (event.button === 1) { event.preventDefault(); void closeTabById(tab.id); } }}>
-              <span>{tabTitle(tab)}</span>
-            </button>
-            <button class="tab-strip__close" aria-label={`${t('tabs.close')} · ${tabTitle(tab)}`} title={t('tabs.close') + (isMac ? ' · ⌘W' : ' · Ctrl W')} onclick={() => closeTabById(tab.id)}>×</button>
-          </div>
-        {/each}
-        <button class="tab-strip__new" aria-label={t('tabs.new')} title={t('tabs.new') + (isMac ? ' · ⌘T' : ' · Ctrl T')} onclick={openHomeTab}>＋</button>
+        <div class="tab-strip__list">
+          {#each displayTabs as tab (tab.id)}
+            <!-- svelte-ignore a11y_no_static_element_interactions -->
+            <div class="tab-strip__tab" class:tab-strip__tab--active={tab.id === activeTabId} oncontextmenu={(event) => openTabContextMenu(event, tab.id)}>
+              <button role="tab" aria-selected={tab.id === activeTabId} title={tabPath(tab) || tabTitle(tab)} onclick={() => activateTab(tab.id)} onauxclick={(event) => { if (event.button === 1) { event.preventDefault(); void closeTabById(tab.id); } }}>
+                <span>{tabTitle(tab)}</span>
+              </button>
+              <button class="tab-strip__close" aria-label={`${t('tabs.close')} · ${tabTitle(tab)}`} title={t('tabs.close') + (isMac ? ' · ⌘W' : ' · Ctrl W')} onclick={() => closeTabById(tab.id)}>×</button>
+            </div>
+          {/each}
+          <button class="tab-strip__new" aria-label={t('tabs.new')} title={t('tabs.new') + (isMac ? ' · ⌘T' : ' · Ctrl T')} onclick={openHomeTab}>＋</button>
+        </div>
+        <button class="tab-strip__more" class:tab-strip__more--open={Boolean(tabMenu && !tabMenu.showCloseSingle)} aria-haspopup="menu" aria-expanded={Boolean(tabMenu && !tabMenu.showCloseSingle)} aria-label={t('tabs.more_actions')} title={t('tabs.more_actions')} onclick={openTabOverflowMenu}>
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="5" cy="12" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="19" cy="12" r="1.8"/></svg>
+        </button>
       </div>
     {/if}
     <nav class="reading-toolbar" class:reading-toolbar--under-tabs={displayTabs.length > 1} aria-label={t('navigation.label')}>
@@ -2764,8 +2956,34 @@
 
 <MediaLightbox item={lightboxItem} onClose={closeLightbox} />
 
+<TabContextMenu
+  open={Boolean(tabMenu)}
+  x={tabMenu?.x ?? 0}
+  y={tabMenu?.y ?? 0}
+  showCloseSingle={tabMenu?.showCloseSingle ?? true}
+  canCloseOther={tabMenuAvailability.canCloseOther}
+  canCloseLeft={tabMenuAvailability.canCloseLeft}
+  canCloseRight={tabMenuAvailability.canCloseRight}
+  canCloseAll={tabMenuAvailability.canCloseAll}
+  canReopen={tabUndoStack.length > 0}
+  {isMac}
+  {reducedMotion}
+  onCloseSingle={() => { const id = tabMenu?.targetId; closeTabMenu(); if (id) void closeTabById(id); }}
+  onCloseOther={() => void applyBatchClose('other', tabMenu?.targetId ?? activeTabId)}
+  onCloseRight={() => void applyBatchClose('right', tabMenu?.targetId ?? activeTabId)}
+  onCloseLeft={() => void applyBatchClose('left', tabMenu?.targetId ?? activeTabId)}
+  onReopen={() => void reopenClosedTabs()}
+  onCloseAll={() => void applyBatchClose('all', tabMenu?.targetId ?? activeTabId)}
+/>
+
 {#if toastMessage}
-  <div class="app-toast" role="status"><span>✦</span>{toastMessage}</div>
+  <div class="app-toast" role="status">
+    <span>✦</span>
+    <span>{toastMessage}</span>
+    {#if toastAction}
+      <button type="button" class="app-toast__action" onclick={toastAction.onClick}>{toastAction.label}</button>
+    {/if}
+  </div>
 {/if}
 
 {#if newWorkspaceOpen}
@@ -2980,8 +3198,9 @@
   .command-result--selected { background: var(--color-primary-alpha-10) !important; box-shadow: inset 2px 0 var(--color-primary); }
   @media (max-width: 700px) { .reading-toolbar__search kbd { display: none; } .reading-toolbar { flex-wrap: wrap; } }
   .reading-toolbar + .welcome { min-height: calc(100vh - 52px); }
-  .tab-strip { position: sticky; top: 0; z-index: 31; display: flex; align-items: flex-end; gap: 2px; height: 38px; padding: 6px 12px 0; overflow-x: auto; overflow-y: hidden; scrollbar-width: none; border-bottom: 1px solid color-mix(in srgb, var(--color-border) 55%, transparent); background: color-mix(in srgb, var(--color-side-bg) 70%, var(--color-bg)); }
-  .tab-strip::-webkit-scrollbar { display: none; }
+  .tab-strip { position: sticky; top: 0; z-index: 31; display: flex; align-items: stretch; gap: 4px; height: 38px; padding: 0 8px 0 12px; border-bottom: 1px solid color-mix(in srgb, var(--color-border) 55%, transparent); background: color-mix(in srgb, var(--color-side-bg) 70%, var(--color-bg)); }
+  .tab-strip__list { display: flex; flex: 1; min-width: 0; align-items: flex-end; gap: 2px; padding-top: 6px; overflow-x: auto; overflow-y: hidden; scrollbar-width: none; }
+  .tab-strip__list::-webkit-scrollbar { display: none; }
   .tab-strip__tab { position: relative; display: flex; flex: 0 1 200px; align-items: center; min-width: 104px; height: 32px; margin-bottom: -1px; border: 1px solid transparent; border-bottom: 0; border-radius: 9px 9px 0 0; color: var(--color-text-gray); transition: background .15s ease, color .15s ease; }
   .tab-strip__tab:hover { color: var(--color-text-secondary); background: color-mix(in srgb, var(--color-bg) 55%, transparent); }
   .tab-strip__tab--active, .tab-strip__tab--active:hover { color: var(--color-text-primary); border-color: color-mix(in srgb, var(--color-border) 75%, transparent); background: var(--color-bg); }
@@ -2991,8 +3210,10 @@
   .tab-strip__close { flex: none; width: 22px; height: 22px; margin-right: 6px; padding: 0; border: 0; border-radius: 6px; color: inherit; background: transparent; font-size: 15px; line-height: 1; cursor: pointer; opacity: 0; }
   .tab-strip__tab:hover .tab-strip__close, .tab-strip__tab--active .tab-strip__close, .tab-strip__close:focus-visible { opacity: .7; }
   .tab-strip__close:hover { background: var(--color-primary-alpha-10); opacity: 1; }
-  .tab-strip__new { flex: none; align-self: center; width: 28px; height: 28px; margin-left: 4px; border: 0; border-radius: 8px; color: var(--color-text-gray); background: transparent; cursor: pointer; }
-  .tab-strip__new:hover { color: var(--color-primary); background: var(--color-primary-alpha-10); }
+  .tab-strip__new, .tab-strip__more { display: grid; place-items: center; flex: none; align-self: center; width: 28px; height: 28px; padding: 0; border: 0; border-radius: 8px; color: var(--color-text-gray); background: transparent; cursor: pointer; transition: background .15s ease, color .15s ease; }
+  .tab-strip__new { margin-left: 4px; }
+  .tab-strip__new:hover, .tab-strip__more:hover, .tab-strip__more--open { color: var(--color-primary); background: var(--color-primary-alpha-10); }
+  .tab-strip__more { margin-left: 2px; border-left: 1px solid color-mix(in srgb, var(--color-border) 55%, transparent); border-radius: 8px; }
   .reading-toolbar.reading-toolbar--under-tabs { top: 38px; }
   .tabs-tip { margin: 22px 0 0; color: var(--color-text-gray); font-size: 12px; }
   :global(.md-reader__markdown-content :is(h1, h2, h3, h4, h5, h6)) { scroll-margin-top: var(--reader-chrome-height, 72px); }
@@ -3429,7 +3650,9 @@
   }
   .reading-progress { position: fixed; top: 0; left: var(--side-width, 0); z-index: 110; width: var(--progress); height: 2px; background: var(--color-primary); box-shadow: 0 0 12px color-mix(in srgb, var(--color-primary) 65%, transparent); transition: width .18s linear; }
   .app-toast { position: fixed; bottom: 28px; left: 50%; z-index: 140; display: flex; align-items: center; gap: 8px; padding: 10px 14px; border: 1px solid color-mix(in srgb, var(--color-primary) 28%, var(--color-border)); border-radius: 11px; color: var(--color-text-primary); background: color-mix(in srgb, var(--color-side-bg) 95%, transparent); box-shadow: 0 14px 32px color-mix(in srgb, var(--color-text-primary) 18%, transparent); font-size: 12px; transform: translateX(-50%); animation: toastIn .25s cubic-bezier(.2,.8,.2,1); backdrop-filter: blur(18px); }
-  .app-toast span { color: var(--color-primary); }
+  .app-toast > span:first-child { color: var(--color-primary); }
+  .app-toast__action { margin-left: 4px; padding: 4px 10px; border: 1px solid color-mix(in srgb, var(--color-primary) 35%, var(--color-border)); border-radius: 7px; color: var(--color-primary); background: var(--color-primary-alpha-10); font: 600 11px var(--font-family-body); cursor: pointer; transition: background .15s ease, color .15s ease; }
+  .app-toast__action:hover { color: var(--color-on-primary); background: var(--color-primary); }
   :global(mark.search-highlight) { border-radius: 3px; color: inherit; background: var(--color-mark); box-shadow: 0 0 0 2px color-mix(in srgb, var(--color-mark) 55%, transparent); transition: background .7s ease, box-shadow .7s ease; }
   :global(mark.search-highlight--soft) { background: color-mix(in srgb, var(--color-mark) 28%, transparent); box-shadow: none; }
   @keyframes toastIn { from { opacity: 0; transform: translate(-50%, 8px) scale(.96); } to { opacity: 1; transform: translate(-50%, 0) scale(1); } }
