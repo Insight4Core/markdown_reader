@@ -4,7 +4,7 @@
   <p><strong>A calm, local-first Markdown reader for notes, technical docs, and AI-generated drafts.</strong></p>
   <p><strong>English</strong> · <a href="./README_zh-CN.md">简体中文</a></p>
   <p><a href="https://insight4core.github.io/markdown_reader/en/">Website</a> · <a href="https://github.com/Insight4Core/markdown_reader/releases/latest">Download</a></p>
-  <p><a href="./docs/RELEASE_NOTES_v0.10.0.md">Latest release notes (0.10.0)</a></p>
+  <p><a href="./docs/RELEASE_NOTES_v0.11.0.md">What's new in 0.11.0</a></p>
 </div>
 
 ## Why Pyrus
@@ -34,6 +34,8 @@ Everything stays on your device. Original files are never moved, copied, or modi
 - **Copy as rich text or Markdown**: Copy formatted HTML (with inlined styles and rasterized diagrams for email/docs) or raw Markdown in one click.
 
 ## Preview
+
+![Pyrus walkthrough: drop a local folder, search with Cmd+K, and switch reading tabs](./docs/screenshots/pyrus-demo-en.gif)
 
 | Rediscover & workspace home | Find anything with `⌘K` |
 | --- | --- |

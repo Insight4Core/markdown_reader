@@ -4,7 +4,7 @@
   <p><strong>一个专注、本地优先的跨平台 Markdown 阅读器与知识空间。</strong></p>
   <p><a href="./README.md">English</a> · <strong>简体中文</strong></p>
   <p><a href="https://insight4core.github.io/markdown_reader/zh-cn/">官方网站</a> · <a href="https://github.com/Insight4Core/markdown_reader/releases/latest">下载</a></p>
-  <p><a href="./docs/RELEASE_NOTES_v0.10.0.md">查看最近更新说明（0.10.0）</a></p>
+  <p><a href="./docs/RELEASE_NOTES_v0.11.0.md">查看 0.11.0 更新说明</a></p>
 </div>
 
 ## 为什么做知返
@@ -34,6 +34,8 @@
 - **一键复制富文本与 Markdown**：复制为带内联样式与图表的富文本（粘贴进邮件和文档不乱版），或直接复制 Markdown 原文。
 
 ## 产品预览
+
+![知返 / Pyrus 快速演示：拖入本地文件夹、⌘K 全局搜索、多标签页切换](./docs/screenshots/pyrus-demo-en.gif)
 
 | 知识库与重新发现 | 使用 `⌘K` 全局找回知识 |
 | --- | --- |
