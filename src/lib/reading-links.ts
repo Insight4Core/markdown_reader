@@ -36,6 +36,13 @@ export function parseReadingLink(href: string): ReadingLink {
 }
 
 export function fragmentCandidates(fragment: string): string[] {
-  const decoded = decodeLinkPart(fragment);
-  return [...new Set([fragment, decoded, encodeURIComponent(decoded)])];
+  const decoded = decodeLinkPart(fragment).trim();
+  const slug = decoded.toLowerCase().replace(/\s+/g, '-');
+  return [...new Set([
+    fragment,
+    decoded,
+    encodeURIComponent(decoded),
+    slug,
+    encodeURIComponent(slug)
+  ])];
 }

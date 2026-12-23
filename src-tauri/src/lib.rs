@@ -14,7 +14,7 @@ fn greet(name: &str) -> String {
     format!("Hello, {}! You've been greeted from Rust!", name)
 }
 
-#[derive(Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct SearchResult {
     file_path: String,
     file_name: String,
@@ -279,10 +279,42 @@ fn document_terms(content: &str, file_name: &str) -> HashMap<String, f64> {
     terms
 }
 
+fn is_ignored_dir_name(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "node_modules"
+            | "target"
+            | "dist"
+            | "build"
+            | "out"
+            | "coverage"
+            | "__pycache__"
+            | "venv"
+            | "vendor"
+            | "pods"
+            | "deriveddata"
+            | "bower_components"
+    )
+}
+
 fn markdown_files(root: &Path) -> Vec<PathBuf> {
+    let root_buf = root.to_path_buf();
     WalkBuilder::new(root)
         .hidden(true)
         .git_ignore(true)
+        .filter_entry(move |entry| {
+            if entry.path() == root_buf {
+                return true;
+            }
+            if entry.file_type().is_some_and(|ft| ft.is_dir()) {
+                if let Some(name) = entry.file_name().to_str() {
+                    if is_ignored_dir_name(name) {
+                        return false;
+                    }
+                }
+            }
+            true
+        })
         .build()
         .filter_map(Result::ok)
         .map(|entry| entry.into_path())
@@ -416,14 +448,17 @@ fn plain_text_line(line: &str) -> String {
         .join(" ")
 }
 
-fn contextual_excerpt(text: &str, query: &str, limit: usize) -> String {
+fn contextual_excerpt_terms(text: &str, terms: &[String], limit: usize) -> String {
     let chars: Vec<char> = text.chars().collect();
     if chars.len() <= limit {
         return text.to_string();
     }
     let lowered = text.to_lowercase();
-    let offset = lowered
-        .find(&query.to_lowercase())
+    let offset = terms
+        .iter()
+        .filter(|term| !term.is_empty())
+        .filter_map(|term| lowered.find(term.as_str()))
+        .min()
         .map(|byte| {
             let lowered_index = lowered[..byte].chars().count();
             chars
@@ -444,6 +479,11 @@ fn contextual_excerpt(text: &str, query: &str, limit: usize) -> String {
         chars[start..end].iter().collect::<String>(),
         if end < chars.len() { "…" } else { "" }
     )
+}
+
+fn contextual_excerpt(text: &str, query: &str, limit: usize) -> String {
+    let lowered = query.to_lowercase();
+    contextual_excerpt_terms(text, std::slice::from_ref(&lowered), limit)
 }
 
 fn best_snippet(content: &str, matched_terms: &[String]) -> String {
@@ -654,87 +694,215 @@ async fn recent_markdown_changes(
     .map_err(|error| error.to_string())
 }
 
+fn tokenize_search_query(query: &str) -> Vec<String> {
+    let mut terms = Vec::new();
+    for raw in query.split_whitespace() {
+        let term = raw.to_lowercase();
+        if !term.is_empty() && !terms.contains(&term) {
+            terms.push(term);
+        }
+    }
+    terms
+}
+
+#[derive(Debug, Clone)]
+struct RankedSearchHit {
+    tier: u8,
+    hit_terms: usize,
+    result: SearchResult,
+}
+
+fn search_document_content(
+    file_path: &Path,
+    content: &str,
+    terms: &[String],
+) -> Vec<RankedSearchHit> {
+    if terms.is_empty() {
+        return Vec::new();
+    }
+    let Some(file_name_os) = file_path.file_name() else {
+        return Vec::new();
+    };
+    let file_name = file_name_os.to_string_lossy().to_string();
+    let file_name_lower = file_name.to_lowercase();
+    let file_stem_lower = file_path
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+
+    let name_hits: Vec<bool> = terms
+        .iter()
+        .map(|term| file_name_lower.contains(term.as_str()))
+        .collect();
+    let name_hit_count = name_hits.iter().filter(|matched| **matched).count();
+
+    let mut doc_covered = name_hits.clone();
+    let mut candidate_lines: Vec<(usize, String, Vec<bool>, usize)> = Vec::new();
+
+    for (i, line) in content.lines().enumerate() {
+        let plain = plain_text_line(line);
+        if plain.is_empty() {
+            continue;
+        }
+        // The group already names the document; prefer its actual content over a duplicate H1.
+        if i == 0 && line.trim_start().starts_with("# ") && file_stem_lower == plain.to_lowercase()
+        {
+            continue;
+        }
+        let plain_lower = plain.to_lowercase();
+        let line_hits: Vec<bool> = terms
+            .iter()
+            .map(|term| plain_lower.contains(term.as_str()))
+            .collect();
+        let line_hit_count = line_hits.iter().filter(|matched| **matched).count();
+        if line_hit_count > 0 {
+            for (idx, matched) in line_hits.iter().enumerate() {
+                if *matched {
+                    doc_covered[idx] = true;
+                }
+            }
+            candidate_lines.push((i + 1, plain, line_hits, line_hit_count));
+        }
+    }
+
+    // Document-level AND: every query term must appear in filename or body.
+    if !doc_covered.iter().all(|matched| *matched) {
+        return Vec::new();
+    }
+
+    let name_all = name_hit_count == terms.len();
+    let joined_terms = terms.join(" ");
+    let joined_dash = terms.join("-");
+    let joined_under = terms.join("_");
+    let name_exact_or_prefix = file_stem_lower == joined_terms
+        || file_stem_lower == joined_dash
+        || file_stem_lower == joined_under
+        || file_stem_lower.starts_with(&terms[0]);
+
+    let file_path_str = file_path.to_string_lossy().to_string();
+    let mut hits = Vec::new();
+
+    if candidate_lines.is_empty() {
+        let tier = if name_all && name_exact_or_prefix {
+            0
+        } else if name_all {
+            1
+        } else {
+            2
+        };
+        hits.push(RankedSearchHit {
+            tier,
+            hit_terms: name_hit_count,
+            result: SearchResult {
+                file_path: file_path_str,
+                file_name,
+                line_number: 1,
+                snippet: best_snippet(content, terms),
+            },
+        });
+        return hits;
+    }
+
+    candidate_lines.sort_by(|a, b| b.3.cmp(&a.3).then_with(|| a.0.cmp(&b.0)));
+
+    // Pick up to 3 representative lines, preferring lines hitting the most terms and ensuring
+    // cross-line AND matches surface at least one line covering uncovered terms.
+    let mut selected_indices: Vec<usize> = Vec::with_capacity(3);
+    let mut covered_so_far = name_hits;
+
+    for (idx, (_, _, _, _)) in candidate_lines.iter().enumerate() {
+        if selected_indices.len() >= 3 {
+            break;
+        }
+        selected_indices.push(idx);
+        for (t_idx, matched) in candidate_lines[idx].2.iter().enumerate() {
+            if *matched {
+                covered_so_far[t_idx] = true;
+            }
+        }
+        if selected_indices.len() == 2 && covered_so_far.iter().any(|m| !*m) {
+            if let Some(cover_idx) = candidate_lines
+                .iter()
+                .enumerate()
+                .skip(idx + 1)
+                .find(|(_, item)| {
+                    item.2
+                        .iter()
+                        .enumerate()
+                        .any(|(t_idx, m)| *m && !covered_so_far[t_idx])
+                })
+                .map(|(found_idx, _)| found_idx)
+            {
+                selected_indices.push(cover_idx);
+                break;
+            }
+        }
+    }
+
+    for idx in selected_indices {
+        let (line_number, plain, _, line_hit_count) = &candidate_lines[idx];
+        let tier = if name_all && name_exact_or_prefix {
+            0
+        } else if name_all {
+            1
+        } else if name_hit_count > 0 {
+            2
+        } else if *line_hit_count == terms.len() {
+            3
+        } else {
+            4
+        };
+        hits.push(RankedSearchHit {
+            tier,
+            hit_terms: (*line_hit_count).max(name_hit_count),
+            result: SearchResult {
+                file_path: file_path_str.clone(),
+                file_name: file_name.clone(),
+                line_number: *line_number,
+                snippet: contextual_excerpt_terms(plain, terms, 160),
+            },
+        });
+    }
+
+    hits
+}
+
+fn rank_search_hits(mut hits: Vec<RankedSearchHit>, limit: usize) -> Vec<SearchResult> {
+    hits.sort_by(|a, b| {
+        a.tier
+            .cmp(&b.tier)
+            .then_with(|| b.hit_terms.cmp(&a.hit_terms))
+            .then_with(|| a.result.file_path.cmp(&b.result.file_path))
+            .then_with(|| a.result.line_number.cmp(&b.result.line_number))
+    });
+    hits.truncate(limit);
+    hits.into_iter().map(|hit| hit.result).collect()
+}
+
 #[tauri::command]
 async fn search_content(
     root_paths: Vec<String>,
     query: String,
 ) -> Result<Vec<SearchResult>, String> {
-    if query.trim().is_empty() {
+    let terms = tokenize_search_query(&query);
+    if terms.is_empty() {
         return Ok(vec![]);
     }
-
-    let query_lower = query.to_lowercase();
 
     // 1. Collect files from every linked knowledge source, without copying them.
     let md_files = markdown_files_for_roots(&root_paths);
 
     // 2. Process files in parallel with rayon
-    let mut results: Vec<SearchResult> = md_files
+    let hits: Vec<RankedSearchHit> = md_files
         .par_iter()
         .filter_map(|file_path| {
             let content = fs::read_to_string(file_path).ok()?;
-            let mut file_results = Vec::new();
-
-            for (i, line) in content.lines().enumerate() {
-                let plain = plain_text_line(line);
-                // The group already names the document; prefer its actual content over a duplicate H1.
-                if i == 0
-                    && line.trim_start().starts_with("# ")
-                    && file_path.file_stem()?.to_string_lossy().to_lowercase()
-                        == plain.to_lowercase()
-                {
-                    continue;
-                }
-                if plain.to_lowercase().contains(&query_lower) {
-                    let file_name = file_path.file_name()?.to_string_lossy().to_string();
-
-                    let snippet = contextual_excerpt(&plain, &query, 160);
-
-                    file_results.push(SearchResult {
-                        file_path: file_path.to_string_lossy().to_string(),
-                        file_name,
-                        line_number: i + 1,
-                        snippet,
-                    });
-
-                    // Max 3 hits per file to avoid noise
-                    if file_results.len() >= 3 {
-                        break;
-                    }
-                }
-            }
-            if file_results.is_empty()
-                && file_path
-                    .file_name()?
-                    .to_string_lossy()
-                    .to_lowercase()
-                    .contains(&query_lower)
-            {
-                file_results.push(SearchResult {
-                    file_path: file_path.to_string_lossy().to_string(),
-                    file_name: file_path.file_name()?.to_string_lossy().to_string(),
-                    line_number: 1,
-                    snippet: best_snippet(&content, std::slice::from_ref(&query_lower)),
-                });
-            }
-            Some(file_results)
+            Some(search_document_content(file_path, &content, &terms))
         })
         .flatten()
         .collect();
 
-    // Stable order keeps grouped results and keyboard selection predictable.
-    results.sort_by(|a, b| {
-        b.file_name
-            .to_lowercase()
-            .contains(&query_lower)
-            .cmp(&a.file_name.to_lowercase().contains(&query_lower))
-            .then_with(|| a.file_path.cmp(&b.file_path))
-            .then_with(|| a.line_number.cmp(&b.line_number))
-    });
-    // Limit total results
-    results.truncate(100);
-
-    Ok(results)
+    Ok(rank_search_hits(hits, 100))
 }
 
 /// Page margins for Export PDF / Print, in millimetres. They must match the `@page` margin in
@@ -1312,5 +1480,80 @@ mod tests {
                 "/tmp/guide.MDX".to_string(),
             ]
         );
+    }
+
+    #[test]
+    fn multi_term_search_enforces_document_and_and_ranks_filenames_first() {
+        let terms = tokenize_search_query("  Rust   Mermaid  rust ");
+        assert_eq!(terms, vec!["rust".to_string(), "mermaid".to_string()]);
+
+        let arch_hits = search_document_content(
+            Path::new("/kb/architecture-overview.md"),
+            "# Overview\nBuilt with Rust and Tauri.\nRenders Mermaid diagrams natively.",
+            &terms,
+        );
+        let partial_hits = search_document_content(
+            Path::new("/kb/notes.md"),
+            "# Notes\nOnly talks about Rust here.",
+            &terms,
+        );
+        let single_line_hits = search_document_content(
+            Path::new("/kb/diagram-guide.md"),
+            "# Guide\nRust renders Mermaid on the fly.",
+            &terms,
+        );
+        let filename_hits = search_document_content(
+            Path::new("/kb/rust-mermaid.md"),
+            "# Design\nA concise reference for rendering pipelines.",
+            &terms,
+        );
+
+        assert!(partial_hits.is_empty());
+        assert_eq!(arch_hits.len(), 2);
+
+        let mut all = Vec::new();
+        all.extend(arch_hits);
+        all.extend(single_line_hits);
+        all.extend(filename_hits);
+        let ranked = rank_search_hits(all, 20);
+        let ordered_names: Vec<&str> = ranked.iter().map(|r| r.file_name.as_str()).collect();
+        // Filename full match -> single-line full match -> cross-line AND match
+        assert_eq!(ordered_names[0], "rust-mermaid.md");
+        assert_eq!(ordered_names[1], "diagram-guide.md");
+        assert_eq!(ordered_names[2], "architecture-overview.md");
+    }
+
+    #[test]
+    fn filename_priority_beats_body_match_for_release_checklist_and_handles_cjk_and_symbols() {
+        let terms = tokenize_search_query("release checklist");
+        let a = search_document_content(
+            Path::new("/kb/release-checklist.md"),
+            "# Steps\nVerify PDF export and installers.",
+            &terms,
+        );
+        let b = search_document_content(
+            Path::new("/kb/notes.md"),
+            "# Notes\nFollow the release checklist before tagging.",
+            &terms,
+        );
+        let ranked = rank_search_hits([b, a].concat(), 10);
+        assert_eq!(ranked[0].file_name, "release-checklist.md");
+        assert_eq!(ranked[1].file_name, "notes.md");
+
+        let cjk_terms = tokenize_search_query("本地 阅读");
+        let cjk = search_document_content(
+            Path::new("/kb/本地阅读指南.md"),
+            "# 指南\n零搬家本地阅读体验。",
+            &cjk_terms,
+        );
+        assert_eq!(cjk.len(), 1);
+
+        let special_terms = tokenize_search_query("C++ [v0.11]");
+        let special = search_document_content(
+            Path::new("/kb/changelog.md"),
+            "# Log\nAdded C++ highlighter notes in [v0.11] release.",
+            &special_terms,
+        );
+        assert_eq!(special.len(), 1);
     }
 }

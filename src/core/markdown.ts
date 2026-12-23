@@ -13,6 +13,9 @@ import mToc from 'markdown-it-table-of-contents'
 import mKatex from '@traptitech/markdown-it-katex'
 import 'katex/dist/katex.min.css'
 import { markdownItMermaid } from '$lib/mermaid-diagrams'
+import { parseFrontmatter } from '$lib/frontmatter'
+import { markdownItWikiLinks } from '$lib/wikilinks'
+import { markdownItDeferLocalImages } from '$lib/relative-images'
 import mAlert from '@/plugins/alert'
 import mMultimdTable from 'markdown-it-multimd-table'
 import MD_PLUGINS from '@/config/md-plugins'
@@ -76,6 +79,8 @@ function initRender({ config = {}, plugins = [...MD_PLUGINS] }: MdOptions) {
   md.linkify.set({ fuzzyEmail: true })
   // builtin plugins
   md.use(mMultimdTable)
+  md.use(markdownItWikiLinks)
+  md.use(markdownItDeferLocalImages)
 
   // custom plugins
   plugins.forEach(name => {
@@ -106,10 +111,9 @@ function initRender({ config = {}, plugins = [...MD_PLUGINS] }: MdOptions) {
   return md
 }
 
-// identify & filter frontmatter
+// identify & filter frontmatter while preserving exact 1-based source line numbers
 function removeFrontmatter(content: string): string {
-  const frontmatterRegex = /^---[\s\S]+?---\n/
-  return content.replace(frontmatterRegex, match => '\n'.repeat((match.match(/\n/g) || []).length))
+  return parseFrontmatter(content).bodyWithPreservedLines
 }
 
 interface MdRender {

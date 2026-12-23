@@ -41,7 +41,10 @@
   import { fade, fly, slide } from 'svelte/transition';
   import { cubicOut } from 'svelte/easing';
   import { parseReadingLink, fragmentCandidates } from '$lib/reading-links';
-  import { readingPercent, unfinishedDocuments, groupSearchHits, highlightParts, documentContext, changeStatus, documentLocation } from '$lib/reading-presentation';
+  import { readingPercent, unfinishedDocuments, groupSearchHits, highlightParts, splitSearchTerms, documentContext, changeStatus, documentLocation } from '$lib/reading-presentation';
+  import { parentDirectory, shouldIgnoreDirectory } from '$lib/workspace-paths';
+  import { parseFrontmatter, type DocumentFrontmatter } from '$lib/frontmatter';
+  import { parseWikiLinkTarget, resolveWikiLink } from '$lib/wikilinks';
   import { applyInPageHighlights, clearInPageHighlights, nextMatchIndex, sanitizeFindSeed, setActiveHighlight } from '$lib/in-page-find';
   import { DEFAULT_TYPOGRAPHY, FONT_SIZE_MIN, FONT_SIZE_MAX, WIDTH_PRESETS, LINE_HEIGHT_PRESETS, normalizeTypography, isDefaultTypography, typographyCssVars, type ReadingTypography } from '$lib/reading-typography';
   import { shouldOpenImageLightbox, scopeSvgIds } from '$lib/media-lightbox';
@@ -50,6 +53,7 @@
   import MediaLightbox, { type LightboxItem } from '$lib/components/MediaLightbox.svelte';
   import WorkspaceSwitcher from '$lib/components/WorkspaceSwitcher.svelte';
   import TabContextMenu from '$lib/components/TabContextMenu.svelte';
+  import DocumentMetaBar from '$lib/components/DocumentMetaBar.svelte';
   import '@/style/index.less';
 
   onMount(() => {
@@ -149,6 +153,7 @@
         openGlobalSearch();
       }
       if (event.key === 'Escape') {
+        isFileDragOver = false;
         if (lightboxItem || globalSearchOpen || (compactEchoMode && knowledgeEchoExpanded)) {
           // Handled by the active top-layer <dialog> cancel event.
         } else if (newWorkspaceOpen && !isCreatingWorkspace) {
@@ -173,7 +178,10 @@
       if (workspaceSwitcherOpen && !target?.closest?.('.workspace-switcher')) workspaceSwitcherOpen = false;
       if (tabMenu && !target?.closest?.('.tab-context-menu') && !target?.closest?.('.tab-strip__more')) tabMenu = null;
     };
-    const closeTabMenuOnWindowChange = () => { if (tabMenu) tabMenu = null; };
+    const closeTabMenuOnWindowChange = () => {
+      if (tabMenu) tabMenu = null;
+      if (isFileDragOver) isFileDragOver = false;
+    };
     window.addEventListener('click', closeMenusOnOutsideClick);
     window.addEventListener('blur', closeTabMenuOnWindowChange);
     window.addEventListener('resize', closeTabMenuOnWindowChange);
@@ -228,11 +236,15 @@
   const isWindows = typeof navigator !== 'undefined' && /Win/i.test(navigator.platform || navigator.userAgent);
   let navigating = $state(false);
   let navigationRequest = 0;
+  let workspaceScanRequest = 0;
+  const MAX_SCAN_ENTRIES = 1500;
   
   let drawerOpen = $state(false);
   let reducedMotion = $state(false);
   const appearanceThemes = ['light', 'dark', 'newsprint', 'terminal', 'glass'];
   let showSidebar = $state(true);
+  let showFrontmatter = $state(true);
+  let currentFrontmatter = $state<DocumentFrontmatter | null>(null);
   let currentTheme = $state('light');
   let appFont = $state('auto');
   let readingTypography = $state<ReadingTypography>({ ...DEFAULT_TYPOGRAPHY });
@@ -530,6 +542,7 @@
     await store.set('maxDepth', maxDepth);
     await store.set('sidebarWidth', sidebarWidth);
     await store.set('showSidebar', showSidebar);
+    await store.set('showFrontmatter', showFrontmatter);
     await store.set('sidebarTab', sidebarTab);
     await store.set('locale', i18nState.locale);
     await store.set('localeChosen', localeChosen);
@@ -618,6 +631,8 @@
         if (savedWidth) sidebarWidth = typeof savedWidth === 'number' ? savedWidth : (savedWidth.value || sidebarWidth);
         const savedSidebar = await store.get('showSidebar');
         if (typeof savedSidebar === 'boolean') showSidebar = savedSidebar;
+        const savedShowFrontmatter = await store.get('showFrontmatter');
+        if (typeof savedShowFrontmatter === 'boolean') showFrontmatter = savedShowFrontmatter;
         const savedSidebarTab = await store.get('sidebarTab');
         if (savedSidebarTab === 'files' || savedSidebarTab === 'toc') sidebarTab = savedSidebarTab;
 
@@ -743,28 +758,42 @@
     }
   });
   
-  function renderReadingContent(content: string) {
-    return mdRender(content, { theme: 'light', plugins: [
+  /** Wait for one animation frame without hanging when macOS throttles rAF in background/dragged windows. */
+  function nextFrame(): Promise<void> {
+    return new Promise(resolve => {
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        window.clearTimeout(timer);
+        resolve();
+      };
+      const timer = window.setTimeout(done, 48);
+      requestAnimationFrame(done);
+    });
+  }
+
+  function renderReadingDocument(content: string): { html: string; meta: DocumentFrontmatter | null } {
+    const { meta } = parseFrontmatter(content);
+    const html = mdRender(content, { theme: 'light', plugins: [
       'Emoji', 'Sub', 'Sup', 'Ins', 'Abbr', 'Katex', 'Mermaid',
       'Mark', 'Deflist', 'Footnote', 'TaskLists', 'TOC', 'Alert'
     ] });
+    return { html, meta };
   }
 
-  async function loadContent(preparedHtml?: string, options: OpenFileOptions = {}) {
+  async function loadContent(prepared?: { html: string; meta: DocumentFrontmatter | null }, options: OpenFileOptions = {}) {
       if (!filePath) return;
       const requestedPath = filePath;
       try {
-        const html = preparedHtml ?? renderReadingContent(await readTextFile(requestedPath));
+        const rendered = prepared ?? renderReadingDocument(await readTextFile(requestedPath));
         if (requestedPath !== filePath) return;
         if (readingError?.path === requestedPath) readingError = null;
-        markdownHtml = html;
+        markdownHtml = rendered.html;
+        currentFrontmatter = rendered.meta;
         headers = [];
         activeHeaderId = '';
         await tick();
-        if (requestedPath !== filePath) return;
-        await loadRelativeImages(requestedPath);
-        if (requestedPath !== filePath) return;
-        await drawDiagrams();
         if (requestedPath !== filePath) return;
         {
            const article = document.querySelector('.md-reader__markdown-content');
@@ -794,16 +823,18 @@
              scrollToSearchMatch(options.search.term, options.search.line);
            } else if (options.position !== undefined) {
              const position = options.position;
-             await new Promise<void>(resolve => requestAnimationFrame(() => {
-               if (requestedPath === filePath) window.scrollTo({ top: position, behavior: 'instant' });
-               resolve();
-             }));
+             await nextFrame();
+             if (requestedPath === filePath) window.scrollTo({ top: position, behavior: 'instant' });
            }
            if (findBarOpen) {
              if (findQuery.trim()) runInPageFind(findQuery, true);
              else clearFindState();
            }
         }
+        // Load local images and Mermaid diagrams without blocking navigation/tab interactivity.
+        void loadRelativeImages(requestedPath).then(() => {
+          if (requestedPath === filePath) return drawDiagrams();
+        });
       } catch (e: any) {
         if (requestedPath !== filePath) return;
         // Keep the last successfully rendered article and its matching outline.
@@ -818,9 +849,9 @@
     const imageRoots = [await dirname(markdownPath)];
     if (folderPath && isWorkspaceFile(markdownPath)) imageRoots.push(...sourcePaths);
 
-    const images = Array.from(article.querySelectorAll<HTMLImageElement>('img[src]'));
+    const images = Array.from(article.querySelectorAll<HTMLImageElement>('img[data-local-src], img[src]'));
     await Promise.all(images.map(async image => {
-      const source = image.getAttribute('src')?.trim();
+      const source = (image.getAttribute('data-local-src') || image.getAttribute('src'))?.trim();
       if (!source || /^(?:[a-z][a-z\d+.-]*:|\/\/|\/|#)/i.test(source)) return;
 
       try {
@@ -843,6 +874,7 @@
           binary += String.fromCharCode(...bytes.subarray(offset, offset + 0x8000));
         }
         image.src = `data:${mimeType};base64,${btoa(binary)}`;
+        image.removeAttribute('data-local-src');
       } catch (error) {
         console.warn('Unable to load relative Markdown image:', source, error);
       }
@@ -871,24 +903,38 @@
     return path.split(/[/\\]/).filter(Boolean).pop() || path;
   }
 
-  async function scanFolder(currentPath: string, currentDepth: number): Promise<FolderEntry[]> {
-    if (currentDepth > maxDepth) return [];
-    
-    let results: FolderEntry[] = [];
+  async function scanFolder(
+    currentPath: string,
+    currentDepth: number,
+    scanId: number,
+    budget: { remaining: number }
+  ): Promise<FolderEntry[]> {
+    if (currentDepth > maxDepth || scanId !== workspaceScanRequest || budget.remaining <= 0) return [];
+
+    const results: FolderEntry[] = [];
     try {
       const entries = await readDir(currentPath);
+      if (scanId !== workspaceScanRequest) return [];
+      const sep = currentPath.endsWith('/') || currentPath.endsWith('\\')
+        ? ''
+        : (currentPath.includes('\\') && !currentPath.includes('/') ? '\\' : '/');
+
       for (const entry of entries) {
-        if (entry.name && !entry.name.startsWith('.')) {
-          const fullPath = currentPath + (currentPath.endsWith('/') || currentPath.endsWith('\\') ? '' : '/') + entry.name;
-          if (entry.isDirectory) {
-            const subFiles = await scanFolder(fullPath, currentDepth + 1);
-            if (subFiles.length > 0) {
-              results.push({ name: entry.name, path: fullPath, depth: currentDepth, isDir: true });
-              results = [...results, ...subFiles];
-            }
-          } else if (entry.isFile && (entry.name.endsWith('.md') || entry.name.endsWith('.markdown') || entry.name.endsWith('.mdx'))) {
-            results.push({ name: entry.name, path: fullPath, depth: currentDepth });
+        if (scanId !== workspaceScanRequest || budget.remaining <= 0) break;
+        if (!entry.name || entry.name.startsWith('.')) continue;
+
+        const fullPath = `${currentPath}${sep}${entry.name}`;
+        if (entry.isDirectory) {
+          if (shouldIgnoreDirectory(entry.name)) continue;
+          const subFiles = await scanFolder(fullPath, currentDepth + 1, scanId, budget);
+          if (scanId !== workspaceScanRequest) return [];
+          if (subFiles.length > 0) {
+            results.push({ name: entry.name, path: fullPath, depth: currentDepth, isDir: true });
+            results.push(...subFiles);
           }
+        } else if (entry.isFile && isMarkdownPath(entry.name)) {
+          results.push({ name: entry.name, path: fullPath, depth: currentDepth });
+          budget.remaining -= 1;
         }
       }
     } catch (e) {
@@ -897,14 +943,18 @@
     return results;
   }
 
-  async function scanWorkspaceSources() {
+  async function scanWorkspaceSources(scanId = ++workspaceScanRequest) {
     if (!folderPath) return [];
-    let results = await scanFolder(folderPath, 1);
+    const budget = { remaining: MAX_SCAN_ENTRIES };
+    const results = await scanFolder(folderPath, 1, scanId, budget);
+    if (scanId !== workspaceScanRequest) return [];
     for (const linkedPath of linkedSourcePaths) {
+      if (scanId !== workspaceScanRequest || budget.remaining <= 0) break;
       if (normalizedPath(linkedPath) === normalizedPath(folderPath)) continue;
-      const children = (await scanFolder(linkedPath, 1)).map(entry => ({ ...entry, depth: entry.depth + 1 }));
+      const children = (await scanFolder(linkedPath, 1, scanId, budget)).map(entry => ({ ...entry, depth: entry.depth + 1 }));
+      if (scanId !== workspaceScanRequest) return [];
       results.push({ name: sourceName(linkedPath), path: linkedPath, depth: 1, isDir: true, isSource: true });
-      results = [...results, ...children];
+      results.push(...children);
     }
     for (const linkedFile of linkedFilePaths) {
       results.push({ name: sourceName(linkedFile), path: linkedFile, depth: 1, isSource: true });
@@ -918,11 +968,16 @@
     closeFindBar(false);
     lightboxItem = null;
     externalMenuOpen = false;
+    exportMenuOpen = false;
+    workspaceSwitcherOpen = false;
+    drawerOpen = false;
+    isFileDragOver = false;
     readingError = null;
     standaloneFilePath = '';
     folderFiles = [];
     filePath = '';
     markdownHtml = '';
+    currentFrontmatter = null;
     activeHeaderId = '';
   }
 
@@ -934,8 +989,11 @@
     recentChanges = [];
     folderPath = path;
     recentWorkspaces = recordRecentWorkspace(recentWorkspaces, path);
-    folderFiles = await scanWorkspaceSources();
     sidebarTab = 'files';
+    const scanId = ++workspaceScanRequest;
+    const scanned = await scanWorkspaceSources(scanId);
+    if (scanId !== workspaceScanRequest || folderPath !== path) return;
+    folderFiles = scanned;
     await restoreWorkspaceTabs();
     void syncStore();
   }
@@ -1023,8 +1081,12 @@
   }
 
   async function refreshFolder() {
-    if (folderPath) {
-       folderFiles = await scanWorkspaceSources();
+    const targetFolder = folderPath;
+    if (!targetFolder) return;
+    const scanId = ++workspaceScanRequest;
+    const scanned = await scanWorkspaceSources(scanId);
+    if (scanId === workspaceScanRequest && folderPath === targetFolder) {
+      folderFiles = scanned;
     }
   }
 
@@ -1100,6 +1162,105 @@
     }
     await linkFile(targetFile);
     void loadKnowledgeEchoes(targetFile);
+  }
+
+  async function openContainingFolder() {
+    if (!filePath) return;
+    const targetFile = filePath;
+    const parentDir = parentDirectory(targetFile);
+    if (!parentDir) {
+      showToast(t('workspace.open_parent_failed'));
+      return;
+    }
+    try {
+      await readDir(parentDir);
+    } catch (error) {
+      console.warn('Unable to open containing folder:', error);
+      showToast(t('workspace.open_parent_failed'));
+      return;
+    }
+
+    // Cancel any in-flight navigation lock and dismiss transient menus immediately so controls stay responsive.
+    navigationRequest += 1;
+    navigating = false;
+    isFileDragOver = false;
+    drawerOpen = false;
+    exportMenuOpen = false;
+    externalMenuOpen = false;
+    workspaceSwitcherOpen = false;
+    tabMenu = null;
+
+    const preservedScroll = Math.round(window.scrollY);
+    if (folderPath && normalizedPath(folderPath) === normalizedPath(parentDir)) {
+      standaloneFilePath = '';
+      showSidebar = true;
+      sidebarTab = 'files';
+      await refreshFolder();
+      void loadKnowledgeEchoes(targetFile);
+      void syncStore();
+      showToast(t('workspace.opened_parent_toast'));
+      return;
+    }
+
+    tabsForStore();
+    saveReadingProgress();
+    tabUndoStack = [];
+    recentChanges = [];
+    folderPath = parentDir;
+    recentWorkspaces = recordRecentWorkspace(recentWorkspaces, parentDir);
+    standaloneFilePath = '';
+    folderFiles = [];
+    sidebarTab = 'files';
+    showSidebar = true;
+
+    // Update tabs & active reading history atomically before awaiting directory scan.
+    const saved = restoreTabs(tabsByWorkspace[parentDir]);
+    const existingTab = saved ? findTabShowing(saved.tabs, targetFile) : undefined;
+    if (saved && existingTab) {
+      tabs = saved.tabs.map(tab =>
+        tab.id === existingTab.id
+          ? { ...tab, history: tab.history.map((v, i) => i === tab.index ? { ...v, position: preservedScroll } : v) }
+          : tab
+      );
+      activeTabId = existingTab.id;
+      readingHistory = existingTab.history.map((v, i) => i === existingTab.index ? { ...v, position: preservedScroll } : { ...v });
+      readingHistoryIndex = existingTab.index;
+    } else if (saved) {
+      const newTab: ReaderTab = {
+        id: nextTabId(),
+        history: [{ path: '', position: 0, fromEcho: false }, { path: targetFile, position: preservedScroll, fromEcho: false }],
+        index: 1
+      };
+      tabs = insertAfter(saved.tabs, saved.activeId, newTab);
+      activeTabId = newTab.id;
+      readingHistory = newTab.history.map(v => ({ ...v }));
+      readingHistoryIndex = 1;
+    } else {
+      const newTab: ReaderTab = {
+        id: nextTabId(),
+        history: [{ path: '', position: 0, fromEcho: false }, { path: targetFile, position: preservedScroll, fromEcho: false }],
+        index: 1
+      };
+      tabs = [newTab];
+      activeTabId = newTab.id;
+      readingHistory = newTab.history.map(v => ({ ...v }));
+      readingHistoryIndex = 1;
+    }
+
+    const scanId = ++workspaceScanRequest;
+    const scanned = await scanWorkspaceSources(scanId);
+    if (scanId !== workspaceScanRequest || folderPath !== parentDir) return;
+    folderFiles = scanned;
+
+    await tick();
+    requestAnimationFrame(() => {
+      if (filePath === targetFile) {
+        window.scrollTo({ top: preservedScroll, behavior: 'instant' });
+      }
+    });
+    void loadKnowledgeEchoes(targetFile);
+    void syncStore();
+    showToast(t('workspace.opened_parent_toast'));
   }
 
   async function removeLinkedFile(path: string) {
@@ -1656,32 +1817,34 @@
     if (!options.history) rememberCurrentVisit();
     const request = ++navigationRequest;
     navigating = true;
-    let html: string;
     try {
-      // Commit navigation only after the new file can actually be read and rendered.
-      html = renderReadingContent(await readTextFile(path));
-    } catch (error) {
+      let rendered: { html: string; meta: DocumentFrontmatter | null };
+      try {
+        // Commit navigation only after the new file can actually be read and rendered.
+        rendered = renderReadingDocument(await readTextFile(path));
+      } catch (error) {
+        if (request !== navigationRequest) return false;
+        readingError = { path, options: { ...options, history: false } };
+        console.error('Unable to open Markdown file:', error);
+        return false;
+      }
       if (request !== navigationRequest) return false;
-      navigating = false;
-      readingError = { path, options: { ...options, history: false } };
-      console.error('Unable to open Markdown file:', error);
-      return false;
+      if (!options.history && path !== filePath) addReadingVisit(path, options.fromEcho);
+      readingError = null;
+      if (unwatch) { unwatch(); unwatch = null; }
+      if (compactEchoMode) knowledgeEchoExpanded = false;
+      standaloneFilePath = standalone ? path : '';
+      filePath = path;
+      if ('__TAURI_INTERNALS__' in window) void getCurrentWindow().setTitle(filePath.split(/[/\\]/).pop() || t('misc.reader_title'));
+      recentFiles = [path, ...recentFiles.filter(item => item !== path)].slice(0, 8);
+      markSeen(path);
+      await loadContent(rendered, { ...options, position: options.position ?? readingProgress[path]?.position ?? 0 });
+      if (request !== navigationRequest) return false;
+      await nextFrame();
+      if (request !== navigationRequest) return false;
+    } finally {
+      if (request === navigationRequest) navigating = false;
     }
-    if (request !== navigationRequest) return false;
-    if (!options.history && path !== filePath) addReadingVisit(path, options.fromEcho);
-    readingError = null;
-    if (unwatch) { unwatch(); unwatch = null; }
-    if (compactEchoMode) knowledgeEchoExpanded = false;
-    standaloneFilePath = standalone ? path : '';
-    filePath = path;
-    if ('__TAURI_INTERNALS__' in window) void getCurrentWindow().setTitle(filePath.split(/[/\\]/).pop() || t('misc.reader_title'));
-    recentFiles = [path, ...recentFiles.filter(item => item !== path)].slice(0, 8);
-    markSeen(path);
-    await loadContent(html, { ...options, position: options.position ?? readingProgress[path]?.position ?? 0 });
-    if (request !== navigationRequest) return false;
-    await new Promise<void>(resolve => requestAnimationFrame(() => resolve()));
-    if (request !== navigationRequest) return false;
-    navigating = false;
     const todaySelection = standalone ? undefined : dailyEchoSelections[folderPath];
     if (todaySelection?.day === currentDayKey && todaySelection.document?.path === path) {
       dailyEchoSelections = { ...dailyEchoSelections, [folderPath]: { ...todaySelection, read: true } };
@@ -2007,36 +2170,74 @@
 
   function scrollToSearchMatch(term: string, line = 0) {
     const article = document.querySelector('.md-reader__markdown-content');
-    if (!article || !term) return;
+    const terms = splitSearchTerms(term);
+    if (!article || terms.length === 0) return;
     const mapped = Array.from(article.querySelectorAll<HTMLElement>('[data-source-start]'))
       .filter(element => Number(element.dataset.sourceStart) <= line && Number(element.dataset.sourceEnd) >= line)
       .sort((a, b) => (Number(a.dataset.sourceEnd) - Number(a.dataset.sourceStart)) - (Number(b.dataset.sourceEnd) - Number(b.dataset.sourceStart)));
-    const target = mapped[0] || Array.from(article.querySelectorAll('p, li, blockquote, pre, td, h1, h2, h3, h4, h5, h6'))
-      .find(element => element.textContent?.toLocaleLowerCase().includes(term.toLocaleLowerCase()));
+    let target: Element | undefined = mapped[0];
+    if (!target) {
+      const loweredTerms = terms.map(t => t.toLocaleLowerCase());
+      let bestScore = 0;
+      for (const element of article.querySelectorAll('p, li, blockquote, pre, td, h1, h2, h3, h4, h5, h6')) {
+        const text = element.textContent?.toLocaleLowerCase() || '';
+        const score = loweredTerms.filter(t => text.includes(t)).length;
+        if (score > bestScore) {
+          bestScore = score;
+          target = element;
+          if (score === loweredTerms.length) break;
+        }
+      }
+    }
     if (!target) return;
     highlightSearchMatch(target, term);
     target.scrollIntoView({ behavior: reducedMotion ? 'instant' : 'smooth', block: 'center' });
   }
 
   function highlightSearchMatch(container: Element, term: string) {
-    document.querySelectorAll('mark.search-highlight').forEach(mark => mark.replaceWith(document.createTextNode(mark.textContent || '')));
+    document.querySelectorAll('mark.search-highlight').forEach(mark => {
+      if (mark.isConnected) mark.replaceWith(document.createTextNode(mark.textContent || ''));
+    });
+    const terms = splitSearchTerms(term);
+    if (terms.length === 0) return;
+    const pattern = new RegExp(terms.map(t => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|'), 'giu');
     const walker = document.createTreeWalker(container, NodeFilter.SHOW_TEXT);
-    const normalizedTerm = term.toLocaleLowerCase();
-    let node: Text | null;
-    while ((node = walker.nextNode() as Text | null)) {
+    const textNodes: Text[] = [];
+    let current: Text | null;
+    while ((current = walker.nextNode() as Text | null)) {
+      if (current.textContent) textNodes.push(current);
+    }
+    const createdMarks: HTMLElement[] = [];
+    for (const node of textNodes) {
       const source = node.textContent || '';
-      const index = source.toLocaleLowerCase().indexOf(normalizedTerm);
-      if (index === -1) continue;
+      const matches = Array.from(source.matchAll(pattern));
+      if (matches.length === 0) continue;
       const fragment = document.createDocumentFragment();
-      fragment.append(source.slice(0, index));
-      const mark = document.createElement('mark');
-      mark.className = 'search-highlight';
-      mark.textContent = source.slice(index, index + term.length);
-      fragment.append(mark, source.slice(index + term.length));
+      let end = 0;
+      for (const match of matches) {
+        const index = match.index!;
+        if (index > end) fragment.append(source.slice(end, index));
+        const mark = document.createElement('mark');
+        mark.className = 'search-highlight';
+        mark.textContent = match[0];
+        fragment.append(mark);
+        createdMarks.push(mark);
+        end = index + match[0].length;
+      }
+      if (end < source.length) fragment.append(source.slice(end));
       node.replaceWith(fragment);
-      window.setTimeout(() => mark.classList.add('search-highlight--soft'), 2400);
-      window.setTimeout(() => mark.replaceWith(document.createTextNode(mark.textContent || '')), 4200);
-      break;
+    }
+    if (createdMarks.length > 0) {
+      window.setTimeout(() => {
+        for (const mark of createdMarks) {
+          if (mark.isConnected) mark.classList.add('search-highlight--soft');
+        }
+      }, 2400);
+      window.setTimeout(() => {
+        for (const mark of createdMarks) {
+          if (mark.isConnected) mark.replaceWith(document.createTextNode(mark.textContent || ''));
+        }
+      }, 4200);
     }
   }
 
@@ -2285,6 +2486,7 @@
     standaloneFilePath = '';
     filePath = '';
     markdownHtml = '';
+    currentFrontmatter = null;
     headers = [];
     activeHeaderId = '';
     getCurrentWindow().setTitle(workspaceName);
@@ -2319,6 +2521,7 @@
     headers = [];
     activeHeaderId = '';
     markdownHtml = '';
+    currentFrontmatter = null;
     drawerOpen = false;
     getCurrentWindow().setTitle(t('misc.reader_title'));
     window.scrollTo({ top: 0, behavior: 'auto' });
@@ -2399,6 +2602,61 @@
     // Classify schemes before filesystem resolution; fragments are not filenames.
     const aTag = target.closest('a');
     if (aTag) {
+      const wikiRaw = aTag.getAttribute('data-wikilink');
+      if (wikiRaw) {
+        e.preventDefault();
+        const parsed = parseWikiLinkTarget(wikiRaw);
+        if (!parsed) return;
+        let candidateFiles = markdownFiles.map(file => file.path);
+        let resolved = resolveWikiLink(parsed, {
+          currentFilePath: filePath,
+          workspaceFiles: candidateFiles,
+          sourceRoots: sourcePaths
+        });
+        if (resolved.kind === 'missing' && filePath) {
+          // Fallback for standalone notes or unindexed siblings in the same folder.
+          const siblingDir = parentDirectory(filePath);
+          if (siblingDir) {
+            try {
+              const entries = await readDir(siblingDir);
+              const sep = siblingDir.endsWith('/') || siblingDir.endsWith('\\') ? '' : (siblingDir.includes('\\') && !siblingDir.includes('/') ? '\\' : '/');
+              const siblingPaths = entries
+                .filter(entry => entry.isFile && entry.name && isMarkdownPath(entry.name))
+                .map(entry => `${siblingDir}${sep}${entry.name}`);
+              if (siblingPaths.length > 0) {
+                resolved = resolveWikiLink(parsed, {
+                  currentFilePath: filePath,
+                  workspaceFiles: [...new Set([...candidateFiles, ...siblingPaths])],
+                  sourceRoots: [...sourcePaths, siblingDir]
+                });
+              }
+            } catch {
+              // Ignore fallback read errors and show standard missing-note toast.
+            }
+          }
+        }
+        try {
+          if (resolved.kind === 'anchor') {
+            if (!scrollToFragment(resolved.fragment)) showToast(t('reading.anchor_missing'));
+          } else if (resolved.kind === 'file') {
+            if (normalizedPath(resolved.path) === normalizedPath(filePath) && resolved.fragment !== undefined) {
+              if (!scrollToFragment(resolved.fragment)) showToast(t('reading.anchor_missing'));
+            } else if (opensInNewTab(e)) {
+              tabsDiscovered = true;
+              await openInNewTab(resolved.path, { anchor: resolved.fragment });
+            } else {
+              await openSpecificFile(resolved.path, { anchor: resolved.fragment });
+            }
+          } else {
+            showToast(t('wikilink.not_found').replace('{name}', resolved.query));
+          }
+        } catch (error) {
+          console.error('Unable to open wikilink:', error);
+          showToast(t('reading.link_failed'));
+        }
+        return;
+      }
+
       const href = aTag.getAttribute('href');
       if (!href) return;
       e.preventDefault();
@@ -2878,7 +3136,14 @@
       </div>
     {:else}
       {#if isStandaloneFile}
-        <div class="reading-context reading-context--standalone" style:--reader-max-width={typographyVars['--reader-max-width']} style:--reader-shell-width={typographyVars['--reader-shell-width']}><span>⌁ {t('workspace.standalone')}</span><span>{sourceName(filePath)}</span>{#if folderPath}<button onclick={addCurrentFileToWorkspace}>＋ {t('workspace.add_current_file')}</button>{/if}</div>
+        <div class="reading-context reading-context--standalone" style:--reader-max-width={typographyVars['--reader-max-width']} style:--reader-shell-width={typographyVars['--reader-shell-width']}>
+          <span>⌁ {t('workspace.standalone')}</span>
+          <span>{sourceName(filePath)}</span>
+          <div class="reading-context__actions">
+            <button onclick={openContainingFolder}>⌖ {t('workspace.open_parent_folder')}</button>
+            {#if folderPath}<button onclick={addCurrentFileToWorkspace}>＋ {t('workspace.add_current_file')}</button>{/if}
+          </div>
+        </div>
       {:else if folderPath}
         <div class:reading-context--with-echo={!compactEchoMode && knowledgeEchoExpanded && (knowledgeEchoLoading || knowledgeEchoes.length > 0)} class="reading-context" style:--reader-max-width={typographyVars['--reader-max-width']} style:--reader-shell-width={typographyVars['--reader-shell-width']}><button class="reading-context__home" onclick={() => openWorkspaceHome()}>⌂ {workspaceName}</button><span>/</span><span>{filePath.replace(folderPath, '').replace(/^\//, '')}</span><button onclick={() => togglePin(filePath)} class:active={pinnedFiles.includes(filePath)}>{pinnedFiles.includes(filePath) ? '✦ ' + t('workspace.unpin') : '✧ ' + t('workspace.pin')}</button></div>
       {/if}
@@ -2890,21 +3155,29 @@
         style:--reader-shell-width={typographyVars['--reader-shell-width']}
         style:--reader-line-height={typographyVars['--reader-line-height']}
       >
-        {#key filePath}
-          {#if showSingleReadingGuide}
-            <aside class="single-reading-guide" aria-label={t('first_reading.title')}>
-              <span class="single-reading-guide__mark">✓</span>
-              <div><small>{t('first_reading.eyebrow')}</small><strong>{t('first_reading.title')}</strong><p>{t('first_reading.text')}</p></div>
-              <div class="single-reading-guide__actions">
-                <button onclick={addCurrentFileToWorkspace}>{folderPath ? t('first_reading.add') : t('first_reading.choose_and_add')}</button>
-                <button onclick={dismissSingleReadingGuide}>{t('first_reading.continue')}</button>
-              </div>
-            </aside>
-          {/if}
-          <div class="md-reader__markdown-content centered">
-            {@html markdownHtml}
-          </div>
-        {/key}
+        <div class="reading-article-column">
+          {#key filePath}
+            {#if showSingleReadingGuide}
+              <aside class="single-reading-guide" aria-label={t('first_reading.title')}>
+                <span class="single-reading-guide__mark">✓</span>
+                <div><small>{t('first_reading.eyebrow')}</small><strong>{t('first_reading.title')}</strong><p>{t('first_reading.text')}</p></div>
+                <div class="single-reading-guide__actions">
+                  {#if !folderPath}
+                    <button onclick={openContainingFolder}>{t('first_reading.open_parent')}</button>
+                  {/if}
+                  <button onclick={addCurrentFileToWorkspace}>{folderPath ? t('first_reading.add') : t('first_reading.choose_and_add')}</button>
+                  <button onclick={dismissSingleReadingGuide}>{t('first_reading.continue')}</button>
+                </div>
+              </aside>
+            {/if}
+            {#if showFrontmatter && currentFrontmatter}
+              <DocumentMetaBar meta={currentFrontmatter} />
+            {/if}
+            <div class="md-reader__markdown-content centered">
+              {@html markdownHtml}
+            </div>
+          {/key}
+        </div>
         {#if !compactEchoMode && knowledgeEchoExpanded && (knowledgeEchoLoading || knowledgeEchoes.length > 0)}
           <aside class="knowledge-echo" aria-label={t('echo.title')}>
             <button bind:this={echoTrigger} class="knowledge-echo__toggle" onclick={collapseEchoSidebar} aria-controls="echo-sidebar-content" aria-expanded="true">
@@ -3147,6 +3420,7 @@
       <span class="setting-hint">{t('external.editor_hint')}</span>
     </div>
     <label class="setting-switch"><span>{t('settings.toggle_sidebar')}</span><input type="checkbox" bind:checked={showSidebar} onchange={syncStore} /><i></i></label>
+    <label class="setting-switch"><span>{t('settings.show_frontmatter')}</span><input type="checkbox" bind:checked={showFrontmatter} onchange={syncStore} /><i></i></label>
     <label class="setting-switch"><span>{t('echo.setting')}</span><input type="checkbox" bind:checked={knowledgeEchoEnabled} onchange={handleKnowledgeEchoToggle} /><i></i></label>
     {#if hiddenEchoCount > 0}
       <button class="workspace-close-button echo-reset-button" onclick={resetKnowledgeEchoes}>{t('echo.restore_hidden')}<span>{hiddenEchoCount}</span></button>
@@ -3601,12 +3875,14 @@
   .reading-context { display: flex; align-items: center; gap: 7px; max-width: var(--reader-max-width, clamp(680px, 74cqi, 100cqi)); margin: 22px auto -10px; padding: 7px 10px; color: var(--color-text-gray); border: 1px solid color-mix(in srgb, var(--color-border) 75%, transparent); border-radius: 10px; background: color-mix(in srgb, var(--color-bg) 48%, transparent); box-shadow: 0 6px 18px color-mix(in srgb, var(--color-text-primary) 3%, transparent); font-size: 11px; transition: max-width .15s ease; }
   .reading-context span:nth-child(3) { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .reading-context button { padding: 5px 8px; border: 1px solid transparent; border-radius: 7px; color: var(--color-text-gray); background: transparent; cursor: pointer; font-size: 11px; white-space: nowrap; }
-  .reading-context > button:last-child { margin-left: auto; }
+  .reading-context > button:last-child, .reading-context__actions { margin-left: auto; }
+  .reading-context__actions { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
   .reading-context button:hover, .reading-context button.active { border-color: var(--color-border); color: var(--color-primary); background: var(--color-primary-alpha-10); }
   .reading-context__home { margin-left: -8px; color: var(--color-text-secondary) !important; font-weight: 650; }
   .md-reader__body { container-name: reading-area; container-type: inline-size; }
   .reading-shell { width: 100%; }
-  .reading-shell > .md-reader__markdown-content { width: 100%; }
+  .reading-article-column { width: 100%; min-width: 0; }
+  .reading-article-column > .md-reader__markdown-content { width: 100%; }
   .knowledge-echo { position: sticky; top: 76px; z-index: 4; isolation: isolate; width: 278px; max-height: calc(100vh - 100px); margin: 0; overflow: hidden; border: 1px solid color-mix(in srgb, var(--color-primary) 28%, var(--color-border)); border-radius: 19px; color: var(--color-text-primary); background: linear-gradient(145deg, color-mix(in srgb, var(--color-side-bg) 94%, transparent), color-mix(in srgb, var(--color-primary-alpha-10) 68%, var(--color-bg))); box-shadow: 0 20px 48px color-mix(in srgb, var(--color-text-primary) 13%, transparent); backdrop-filter: blur(24px) saturate(135%); animation: echoEnter .42s cubic-bezier(.16,1,.3,1); }
   .knowledge-echo::before { position: absolute; top: -92px; right: -72px; z-index: -1; width: 210px; height: 210px; border: 1px solid color-mix(in srgb, var(--color-primary) 13%, transparent); border-radius: 50%; content: ''; box-shadow: 0 0 0 32px color-mix(in srgb, var(--color-primary) 4%, transparent), 0 0 0 66px color-mix(in srgb, var(--color-important) 3%, transparent); pointer-events: none; }
   .knowledge-echo__toggle { display: flex; align-items: center; width: 100%; gap: 10px; padding: 13px 14px; border: 0; color: var(--color-text-primary); background: transparent; cursor: pointer; text-align: left; }
@@ -3644,7 +3920,9 @@
   @container reading-area (min-width: 1100px) {
     .reading-context--with-echo { max-width: var(--reader-shell-width, clamp(960px, 82cqi, calc(100cqi - 48px))); }
     .reading-shell--with-echo { display: grid; grid-template-columns: minmax(0, 1fr) 278px; align-items: start; width: var(--reader-shell-width, clamp(960px, 82cqi, calc(100cqi - 48px))); gap: 28px; margin: 0 auto; transition: width .15s ease; }
-    .reading-shell--with-echo > .md-reader__markdown-content { min-width: 0; max-width: none; margin: 0; padding-right: 36px; padding-left: 36px; }
+    .reading-shell--with-echo > .reading-article-column { min-width: 0; }
+    .reading-shell--with-echo .md-reader__markdown-content { min-width: 0; max-width: none; margin: 0; padding-right: 36px; padding-left: 36px; }
+    .reading-shell--with-echo :global(.doc-meta-wrap) { max-width: none; padding: 24px 36px 0; }
     .reading-shell--with-echo .knowledge-echo { position: sticky; top: 76px; right: auto; bottom: auto; z-index: 4; width: 278px; max-height: calc(100vh - 100px); margin: 24px 0 70px; }
     .reading-shell--with-echo .knowledge-echo__body { max-height: calc(100vh - 164px); overflow-y: auto; }
   }

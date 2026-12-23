@@ -42,4 +42,7 @@ test('malformed percent encodings do not crash reading', () => {
 test('fragments match both literal and encoded heading IDs', () => {
   assert.deepEqual(fragmentCandidates('%E6%A0%87%E9%A2%98'), ['%E6%A0%87%E9%A2%98', '标题']);
   assert.deepEqual(fragmentCandidates('标题'), ['标题', '%E6%A0%87%E9%A2%98']);
+  assert.ok(fragmentCandidates('Shortcuts').includes('shortcuts'));
+  assert.ok(fragmentCandidates('Design Principles').includes('design-principles'));
+  assert.ok(fragmentCandidates('设计 原则').includes(encodeURIComponent('设计-原则')));
 });

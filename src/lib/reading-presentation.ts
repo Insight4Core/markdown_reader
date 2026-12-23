@@ -24,12 +24,26 @@ export function groupSearchHits(hits: SearchHit[]): SearchDocument[] {
   return [...documents.values()];
 }
 
+/** Split a search query into unique non-empty terms ordered longest-first for safe regex highlighting. */
+export function splitSearchTerms(query: string): string[] {
+  const seen = new Set<string>();
+  const terms: string[] = [];
+  for (const part of query.trim().split(/\s+/)) {
+    if (!part) continue;
+    const key = part.toLocaleLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    terms.push(part);
+  }
+  return terms.sort((a, b) => b.length - a.length);
+}
+
 /** Return text parts, never HTML. The view renders matches with native <mark> tags. */
 export function highlightParts(text: string, query: string): { text: string; matched: boolean }[] {
-  const term = query.trim();
-  if (!term) return [{ text, matched: false }];
-  const escaped = term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const pattern = new RegExp(escaped, 'giu');
+  const terms = splitSearchTerms(query);
+  if (terms.length === 0) return [{ text, matched: false }];
+  const escaped = terms.map(term => term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+  const pattern = new RegExp(escaped.join('|'), 'giu');
   const parts: { text: string; matched: boolean }[] = [];
   let end = 0;
   for (const match of text.matchAll(pattern)) {

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readingPercent, unfinishedDocuments, groupSearchHits, highlightParts, documentContext } from '../src/lib/reading-presentation.ts';
+import { readingPercent, unfinishedDocuments, groupSearchHits, highlightParts, splitSearchTerms, documentContext } from '../src/lib/reading-presentation.ts';
 
 test('continue reading contains only unfinished, scrolled notes in recency order', () => {
   const files = ['new', 'started', 'older', 'done', 'short', 'near-end'].map(path => ({ path }));
@@ -50,4 +50,21 @@ test('recent changes are new until opened, then updated when edited again', asyn
   assert.equal(documentLocation('/kb/notes/ai/plan.md', ['/kb']), 'kb / notes/ai');
   assert.equal(documentLocation('/kb/plan.md', ['/kb']), 'kb');
   assert.equal(documentLocation('C:\\agents\\out\\report.md', ['C:\\agents']), 'agents / out');
+});
+
+test('multi-term highlight matches every unique term safely including special regex chars and CJK', () => {
+  assert.deepEqual(splitSearchTerms('  rust   Mermaid RUST  '), ['Mermaid', 'rust']);
+  const parts = highlightParts('Rust indexer renders Mermaid diagrams', 'rust mermaid');
+  assert.deepEqual(parts.filter(p => p.matched).map(p => p.text), ['Rust', 'Mermaid']);
+  assert.equal(parts.map(p => p.text).join(''), 'Rust indexer renders Mermaid diagrams');
+
+  const special = highlightParts('Support C++ and [v0.11] notes', 'C++ [v0.11]');
+  assert.deepEqual(special.filter(p => p.matched).map(p => p.text), ['C++', '[v0.11]']);
+
+  const cjk = highlightParts('本地 Markdown 阅读体验打磨', '阅读 本地');
+  assert.deepEqual(cjk.filter(p => p.matched).map(p => p.text), ['本地', '阅读']);
+
+  // Longest term matches first so short sub-term does not slice a longer term.
+  const overlap = highlightParts('markdown-it renders markdown', 'mark markdown');
+  assert.deepEqual(overlap.filter(p => p.matched).map(p => p.text), ['markdown', 'markdown']);
 });
