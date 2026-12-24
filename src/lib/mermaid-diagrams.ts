@@ -85,6 +85,8 @@ export function renderMermaidDiagrams(container: Element, options: DiagramOption
     const slot = document.createElement('div');
     slot.className = 'mermaid-diagram mermaid-diagram--pending';
     slot.dataset.mermaidSource = placeholder.textContent ?? '';
+    if (placeholder.dataset.sourceStart) slot.dataset.sourceStart = placeholder.dataset.sourceStart;
+    if (placeholder.dataset.sourceEnd) slot.dataset.sourceEnd = placeholder.dataset.sourceEnd;
     placeholder.replaceWith(slot);
   }
   const slots = Array.from(container.querySelectorAll<HTMLElement>('.mermaid-diagram[data-mermaid-source]'));

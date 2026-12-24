@@ -88,12 +88,23 @@ export async function articleHtmlForClipboard(article: Element): Promise<string>
   return `<div style='font-family:${FONT_BODY};font-size:15px;line-height:1.6;color:#1f2328;'>${clone.innerHTML}</div>`;
 }
 
+function parseViewBoxSize(svg: SVGSVGElement): { width: number; height: number } | null {
+  const attr = svg.getAttribute('viewBox');
+  if (!attr) return null;
+  const parts = attr.trim().split(/[\s,]+/).map(Number);
+  if (parts.length === 4 && Number.isFinite(parts[2]) && Number.isFinite(parts[3]) && parts[2] > 0 && parts[3] > 0) {
+    return { width: parts[2], height: parts[3] };
+  }
+  return null;
+}
+
 /** Diagrams (Mermaid) are inline SVG, which most paste targets ignore; swap in a PNG when the browser allows it. */
 async function rasterizeSvg(svg: SVGSVGElement, shown?: { width: number; height: number }) {
   try {
     const viewBox = svg.viewBox?.baseVal;
-    const width = Math.round(shown?.width || viewBox?.width || Number(svg.getAttribute('width')) || 0);
-    const height = Math.round(shown?.height || viewBox?.height || Number(svg.getAttribute('height')) || 0);
+    const parsedBox = (!shown?.width && !viewBox?.width) ? parseViewBoxSize(svg) : null;
+    const width = Math.round(shown?.width || viewBox?.width || parsedBox?.width || Number(svg.getAttribute('width')) || 0);
+    const height = Math.round(shown?.height || viewBox?.height || parsedBox?.height || Number(svg.getAttribute('height')) || 0);
     if (width < 24 || height < 24) return; // icons and decorations, not diagrams
     const source = svg.cloneNode(true) as SVGSVGElement;
     source.setAttribute('xmlns', 'http://www.w3.org/2000/svg');

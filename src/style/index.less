@@ -749,6 +749,12 @@ body.md-reader {
   .reading-progress,
   .single-reading-guide,
   .knowledge-echo,
+  .review-diff-banner,
+  .reading-diff-view,
+  .review-panel,
+  .review-drawer-overlay,
+  .review-floating-bar,
+  .review-popover,
   .find-bar,
   .tab-context-menu,
   .floating-gear,
@@ -778,7 +784,9 @@ body.md-reader {
   }
 
   .md-reader__markdown-content,
-  .md-reader__markdown-content.centered {
+  .md-reader__markdown-content.centered,
+  .md-reader__markdown-content.reading-article--diff-hidden {
+    display: block !important;
     width: auto !important;
     max-width: none !important;
     font-size: 15px !important;
@@ -787,6 +795,15 @@ body.md-reader {
     padding: 0 !important;
     box-shadow: none !important;
     animation: none !important;
+
+    .review-annotated-block::before,
+    .review-annotated-block::after {
+      display: none !important;
+    }
+
+    tr.review-annotated-block > :first-child {
+      box-shadow: none !important;
+    }
 
     mark.in-page-find,
     mark.in-page-find--active {
@@ -883,5 +900,67 @@ body.md-reader {
       background: transparent !important;
       padding: 0;
     }
+  }
+}
+
+/* v0.13.0 AI Document Review Workbench: non-invasive leaf-block gutter markers & diff hiding */
+body.md-reader {
+  .md-reader__markdown-content.reading-article--diff-hidden {
+    display: none;
+  }
+
+  .md-reader__markdown-content {
+    .review-annotated-block:not(tr) {
+      position: relative;
+    }
+
+    .review-annotated-block:not(tr)::before {
+      position: absolute;
+      left: -18px;
+      top: 3px;
+      bottom: 3px;
+      width: 3px;
+      border-radius: 99px;
+      background: var(--color-primary);
+      opacity: 0.85;
+      content: '';
+      cursor: pointer;
+    }
+
+    .review-annotated-block:not(tr)::after {
+      position: absolute;
+      left: -25px;
+      top: 2px;
+      box-sizing: border-box;
+      min-width: 17px;
+      height: 17px;
+      padding: 0 4px;
+      border-radius: 999px;
+      background: var(--color-primary);
+      color: var(--color-on-primary);
+      font: 700 10px/17px var(--font-family-body);
+      text-align: center;
+      content: attr(data-review-count);
+      box-shadow: 0 2px 6px color-mix(in srgb, var(--color-text-primary) 22%, transparent);
+      cursor: pointer;
+    }
+
+    tr.review-annotated-block > :first-child {
+      box-shadow: inset 3px 0 0 var(--color-primary);
+    }
+
+    .review-annotated-block--pulse {
+      animation: reviewBlockPulse 1.15s ease;
+    }
+  }
+}
+
+@keyframes reviewBlockPulse {
+  0% {
+    box-shadow: 0 0 0 4px color-mix(in srgb, var(--color-primary) 28%, transparent);
+    border-radius: 6px;
+  }
+  100% {
+    box-shadow: 0 0 0 0 transparent;
   }
 }

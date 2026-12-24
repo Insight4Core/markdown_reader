@@ -4,7 +4,7 @@
   <p><strong>A calm, local-first Markdown reader for notes, technical docs, and AI-generated drafts.</strong></p>
   <p><strong>English</strong> · <a href="./README_zh-CN.md">简体中文</a></p>
   <p><a href="https://insight4core.github.io/markdown_reader/en/">Website</a> · <a href="https://github.com/Insight4Core/markdown_reader/releases/latest">Download</a></p>
-  <p><a href="./docs/RELEASE_NOTES_v0.12.1.md">What's new in 0.12.1</a></p>
+  <p><a href="./docs/RELEASE_NOTES_v0.13.0.md">What's new in 0.13.0</a></p>
 </div>
 
 ## Why Pyrus
@@ -28,6 +28,11 @@ Everything stays on your device. Original files are never moved, copied, or modi
 - **Link without copying**: Attach extra folders or standalone files from anywhere on disk as linked sources—originals stay right where they are.
 - **Recent changes**: See notes created or modified in the past 7 days marked as *New*, *Updated*, or *Read*. Files written in the background by AI tools appear automatically.
 - **Knowledge Echoes & Today's Echo**: Quiet, on-device resurfacing that connects what you are reading to related older notes and brings one worthwhile note back each day—calculated entirely locally.
+
+### AI Document Review Workbench (New in 0.13.0)
+- **Zero-noise inline annotations**: Select any passage to leave line-anchored review notes (stored locally in Pyrus—never modifying your `.md` file or dirtying Git). Completely invisible until you annotate or edit.
+- **Copy structured feedback (`⌥⌘C` / `Ctrl+Alt+C`)**: Export all review comments with exact line numbers (`Line N` / `Lines N–M`) and quotes in one click to paste straight into Claude Code, Cursor, Codex, or any AI chat.
+- **Live Reading Diff**: When an AI tool or external editor updates the open file on disk, Pyrus refreshes automatically, shows cumulative `+N / -M` changes, lets you inspect a read-only source Unified Diff, and re-anchors your existing notes.
 
 ### Clean Export & Sharing
 - **Export PDF / Print (`⌘P` / `Ctrl+P`)**: Always laid out cleanly on white paper, with long code blocks flowing across pages and captions kept with their tables and images.
@@ -55,6 +60,7 @@ Everything stays on your device. Original files are never moved, copied, or modi
 | Switch tabs | `⌘1–9` / `⇧⌘[` `⇧⌘]` | `Ctrl+1–9` / `Ctrl+Tab` |
 | Toggle sidebar | `⌘\` | `Ctrl+\` |
 | Back / Forward in reading history | `⌥←` / `⌥→` | `Alt+←` / `Alt+→` |
+| Copy review notes for AI | `⌥⌘C` | `Ctrl+Alt+C` |
 | Export PDF / Print | `⌘P` | `Ctrl+P` |
 
 ## Getting Started

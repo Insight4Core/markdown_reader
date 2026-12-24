@@ -108,6 +108,14 @@ function initRender({ config = {}, plugins = [...MD_PLUGINS] }: MdOptions) {
       return map ? html.replace(/<pre\b/, `<pre data-source-start="${map[0] + 1}" data-source-end="${map[1]}"`) : html
     }
   }
+  if (md.renderer.rules.math_block) {
+    const renderMathBlock = md.renderer.rules.math_block
+    md.renderer.rules.math_block = (tokens, index, options, env, self) => {
+      const html = renderMathBlock(tokens, index, options, env, self)
+      const map = tokens[index].map
+      return map ? html.replace(/<p\b/, `<p data-source-start="${map[0] + 1}" data-source-end="${map[1]}"`) : html
+    }
+  }
   return md
 }
 

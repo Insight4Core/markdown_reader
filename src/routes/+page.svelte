@@ -1,6 +1,6 @@
 <script lang="ts">
   import { open, ask } from '@tauri-apps/plugin-dialog';
-  import { readFile, readTextFile, writeTextFile, mkdir, exists, watch, readDir } from '@tauri-apps/plugin-fs';
+  import { readFile, readTextFile, writeTextFile, mkdir, exists, watch, readDir, BaseDirectory } from '@tauri-apps/plugin-fs';
   import { getCurrentWindow } from '@tauri-apps/api/window';
   import { load } from '@tauri-apps/plugin-store';
   import { resolve, dirname, join } from '@tauri-apps/api/path';
@@ -54,6 +54,31 @@
   import WorkspaceSwitcher from '$lib/components/WorkspaceSwitcher.svelte';
   import TabContextMenu from '$lib/components/TabContextMenu.svelte';
   import DocumentMetaBar from '$lib/components/DocumentMetaBar.svelte';
+  import ReviewSelectionBar from '$lib/components/ReviewSelectionBar.svelte';
+  import ReviewPanel from '$lib/components/ReviewPanel.svelte';
+  import ReadingDiffView from '$lib/components/ReadingDiffView.svelte';
+  import {
+    REVIEW_STORE_SCHEMA_VERSION,
+    canonicalAnnotationPath,
+    canonicalBasename,
+    normalizeQuoteText,
+    extractCleanTextFromFragment,
+    collectLeafSourceBlocks,
+    reanchorAnnotations,
+    createEmptyReviewStoreData,
+    parseReviewStoreData,
+    upsertFileAnnotations,
+    resolveReviewDisplayPath,
+    formatReviewPrompt,
+    type PlatformKind,
+    type ReviewAnnotation,
+    type ReviewAnnotationsStoreData,
+  } from '$lib/review-annotations';
+  import {
+    computeReadingDiff,
+    SnapshotLruMap,
+    type ReadingDiffResult,
+  } from '$lib/reading-diff';
   import '@/style/index.less';
 
   onMount(() => {
@@ -67,9 +92,16 @@
     let echoResizeObserver: ResizeObserver | null = null;
     const dayRefreshTimer = window.setInterval(() => currentDayKey = localDayKey(), 60000);
     // Notes written by other apps (often AI tools) should show up without a manual refresh.
-    const refreshRecentChanges = () => { if (folderPath && !filePath) recentChangesRefresh += 1; };
+    const refreshRecentChanges = () => {
+      if (folderPath && !filePath) recentChangesRefresh += 1;
+      if (filePath && !navigating) void checkExternalDiskChange(filePath);
+    };
     const recentChangesTimer = window.setInterval(refreshRecentChanges, RECENT_CHANGES_POLL_MS);
     window.addEventListener('focus', refreshRecentChanges);
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') void flushReviewSave();
+    };
+    document.addEventListener('visibilitychange', handleVisibilityChange);
     if ('__TAURI_INTERNALS__' in window) {
       unlistenPromise = listen<string | string[]>('sys-open-file', (event) => {
         const payload = event.payload;
@@ -106,6 +138,16 @@
     document.addEventListener('click', handleMarkdownClick, true);
     // Middle-click on a note link opens it in a new tab.
     document.addEventListener('auxclick', handleMarkdownClick, true);
+    document.addEventListener('pointerdown', handleArticlePointerDown, true);
+    document.addEventListener('pointerup', handleArticlePointerUp, true);
+    document.addEventListener('selectionchange', handleDocumentSelectionChange);
+    const handleArticleKeyup = (event: KeyboardEvent) => {
+      if (!reviewModeEnabled || showDiffBody || !filePath) return;
+      if (event.shiftKey || event.key === 'Shift' || event.key.startsWith('Arrow')) {
+        evaluateArticleSelection();
+      }
+    };
+    document.addEventListener('keyup', handleArticleKeyup);
     const handleGlobalShortcut = (event: KeyboardEvent) => {
       const target = event.target as HTMLElement;
       const editing = target.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName);
@@ -152,7 +194,28 @@
         event.preventDefault();
         openGlobalSearch();
       }
+      const copyReviewCombo =
+        ((isMac && event.metaKey && event.altKey && !event.ctrlKey) ||
+          (!isMac && event.ctrlKey && event.altKey && !event.metaKey)) &&
+        !event.shiftKey &&
+        event.code === 'KeyC';
+      if (
+        copyReviewCombo &&
+        reviewModeEnabled &&
+        filePath &&
+        currentAnnotations.length > 0 &&
+        !editing &&
+        !globalSearchOpen &&
+        !newWorkspaceOpen &&
+        !lightboxItem &&
+        !drawerOpen &&
+        !(compactEchoMode && knowledgeEchoExpanded)
+      ) {
+        event.preventDefault();
+        void copyReviewPrompt();
+      }
       if (event.key === 'Escape') {
+        if (event.isComposing) return;
         isFileDragOver = false;
         if (lightboxItem || globalSearchOpen || (compactEchoMode && knowledgeEchoExpanded)) {
           // Handled by the active top-layer <dialog> cancel event.
@@ -165,6 +228,14 @@
           externalMenuOpen = false;
           workspaceSwitcherOpen = false;
           tabMenu = null;
+        } else if (selectionBarMode === 'composer') {
+          dismissSelectionBar();
+        } else if (reviewPanelEditing) {
+          reviewPanelRef?.cancelEditing();
+        } else if (compactEchoMode && reviewPanelOpen) {
+          reviewPanelOpen = false;
+        } else if (selectionBarMode === 'pill') {
+          dismissSelectionBar();
         } else if (findBarOpen) {
           closeFindBar();
         }
@@ -181,10 +252,16 @@
     const closeTabMenuOnWindowChange = () => {
       if (tabMenu) tabMenu = null;
       if (isFileDragOver) isFileDragOver = false;
+      if (selectionBarMode === 'pill') dismissSelectionBar();
+      else if (selectionBarMode === 'composer') clampComposerPosition();
+    };
+    const handleWindowScrollSelection = () => {
+      if (selectionBarMode === 'pill') dismissSelectionBar();
     };
     window.addEventListener('click', closeMenusOnOutsideClick);
     window.addEventListener('blur', closeTabMenuOnWindowChange);
     window.addEventListener('resize', closeTabMenuOnWindowChange);
+    window.addEventListener('scroll', handleWindowScrollSelection, { passive: true });
     requestAnimationFrame(() => {
       const readingBody = document.querySelector('.md-reader__body');
       if (!readingBody || typeof ResizeObserver === 'undefined') return;
@@ -192,19 +269,31 @@
         const isCompact = (entries[0]?.contentRect.width || 0) < 1100;
         if (isCompact === compactEchoMode) return;
         compactEchoMode = isCompact;
-        knowledgeEchoExpanded = !isCompact;
+        if (isCompact) {
+          reviewPanelOpen = false;
+          knowledgeEchoExpanded = false;
+        } else if (!reviewPanelOpen) {
+          knowledgeEchoExpanded = true;
+        }
       });
       echoResizeObserver.observe(readingBody);
     });
     return () => {
       motionPreference.removeEventListener('change', updateMotionPreference);
       window.removeEventListener('scroll', saveReadingProgress);
+      window.removeEventListener('scroll', handleWindowScrollSelection);
       document.removeEventListener('click', handleMarkdownClick, true);
+      document.removeEventListener('pointerdown', handleArticlePointerDown, true);
+      document.removeEventListener('pointerup', handleArticlePointerUp, true);
+      document.removeEventListener('selectionchange', handleDocumentSelectionChange);
+      document.removeEventListener('keyup', handleArticleKeyup);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
       window.removeEventListener('keydown', handleGlobalShortcut);
       window.removeEventListener('click', closeMenusOnOutsideClick);
       window.removeEventListener('blur', closeTabMenuOnWindowChange);
       window.removeEventListener('resize', closeTabMenuOnWindowChange);
       if (findTimer) clearTimeout(findTimer);
+      clearExternalRefreshTimer();
       window.clearInterval(dayRefreshTimer);
       window.clearInterval(recentChangesTimer);
       window.removeEventListener('focus', refreshRecentChanges);
@@ -234,6 +323,7 @@
   let tabMenuAvailability = $derived(tabMenu ? tabBatchAvailability(displayTabs, tabMenu.targetId) : { canCloseOther: false, canCloseLeft: false, canCloseRight: false, canCloseAll: false });
   const isMac = typeof navigator !== 'undefined' && /Mac/i.test(navigator.platform || navigator.userAgent);
   const isWindows = typeof navigator !== 'undefined' && /Win/i.test(navigator.platform || navigator.userAgent);
+  const currentPlatform: PlatformKind = isMac ? 'mac' : isWindows ? 'win' : 'linux';
   let navigating = $state(false);
   let navigationRequest = 0;
   let workspaceScanRequest = 0;
@@ -244,7 +334,47 @@
   const appearanceThemes = ['light', 'dark', 'newsprint', 'terminal', 'glass'];
   let showSidebar = $state(true);
   let showFrontmatter = $state(true);
+  let reviewModeEnabled = $state(true);
   let currentFrontmatter = $state<DocumentFrontmatter | null>(null);
+  let reviewStore: any = null;
+  let reviewStoreData = $state<ReviewAnnotationsStoreData>(createEmptyReviewStoreData());
+  let reviewSaveTimer: ReturnType<typeof setTimeout> | null = null;
+  let reviewSaveChain: Promise<void> = Promise.resolve();
+  let reviewPanelOpen = $state(false);
+  let reviewPanelEditing = $state(false);
+  let reviewPanelRef = $state<{ cancelEditing: () => void } | undefined>(undefined);
+  let activeReviewAnnotationId = $state<string | null>(null);
+  let selectionBarRef = $state<{ hasDraftText: () => boolean } | undefined>(undefined);
+  let selectionBarMode = $state<'hidden' | 'pill' | 'composer'>('hidden');
+  let selectionBarPos = $state({ left: 0, top: 0 });
+  let pendingSelection = $state({ lineStart: 1, lineEnd: 1, quote: '', quoteTruncated: false });
+  let lastRenderedRaw = '';
+  const diffSnapshots = new SnapshotLruMap();
+  let currentDiff = $state<ReadingDiffResult | null>(null);
+  let diffViewOpen = $state(false);
+  let preDiffScrollY = 0;
+  let externalRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+  let refreshInFlight = false;
+  let refreshPending = false;
+  let activeToastTag: 'review-copy' | 'review-undo' | null = null;
+  let pendingReviewUndo: { canonicalKey: string; filePath: string; annotations: ReviewAnnotation[] } | null = null;
+  let articlePointerDown = { active: false, x: 0, y: 0, prevSel: '' };
+  let suppressNextArticleClickUntil = 0;
+  let currentCanonicalKey = $derived(filePath ? canonicalAnnotationPath(filePath, currentPlatform) : '');
+  let currentAnnotations = $derived<ReviewAnnotation[]>(
+    currentCanonicalKey ? (reviewStoreData.files[currentCanonicalKey]?.annotations ?? []) : []
+  );
+  let showDiffBody = $derived(reviewModeEnabled && diffViewOpen && Boolean(currentDiff && !currentDiff.tooLarge));
+  let activeRightRail = $derived<'review' | 'echo' | null>(
+    !filePath
+      ? null
+      : (reviewModeEnabled && reviewPanelOpen && currentAnnotations.length > 0)
+        ? 'review'
+        : (knowledgeEchoExpanded && (knowledgeEchoLoading || knowledgeEchoes.length > 0))
+          ? 'echo'
+          : null
+  );
+  let showDesktopRightRail = $derived(!compactEchoMode && activeRightRail !== null);
   let currentTheme = $state('light');
   let appFont = $state('auto');
   let readingTypography = $state<ReadingTypography>({ ...DEFAULT_TYPOGRAPHY });
@@ -543,6 +673,7 @@
     await store.set('sidebarWidth', sidebarWidth);
     await store.set('showSidebar', showSidebar);
     await store.set('showFrontmatter', showFrontmatter);
+    await store.set('reviewModeEnabled', reviewModeEnabled);
     await store.set('sidebarTab', sidebarTab);
     await store.set('locale', i18nState.locale);
     await store.set('localeChosen', localeChosen);
@@ -633,6 +764,9 @@
         if (typeof savedSidebar === 'boolean') showSidebar = savedSidebar;
         const savedShowFrontmatter = await store.get('showFrontmatter');
         if (typeof savedShowFrontmatter === 'boolean') showFrontmatter = savedShowFrontmatter;
+        const savedReviewMode = await store.get('reviewModeEnabled');
+        if (typeof savedReviewMode === 'boolean') reviewModeEnabled = savedReviewMode;
+        await loadReviewStoreIfExists();
         const savedSidebarTab = await store.get('sidebarTab');
         if (savedSidebarTab === 'files' || savedSidebarTab === 'toc') sidebarTab = savedSidebarTab;
 
@@ -773,21 +907,24 @@
     });
   }
 
-  function renderReadingDocument(content: string): { html: string; meta: DocumentFrontmatter | null } {
+  type PreparedDocument = { html: string; meta: DocumentFrontmatter | null; raw: string };
+
+  function renderReadingDocument(content: string): PreparedDocument {
     const { meta } = parseFrontmatter(content);
     const html = mdRender(content, { theme: 'light', plugins: [
       'Emoji', 'Sub', 'Sup', 'Ins', 'Abbr', 'Katex', 'Mermaid',
       'Mark', 'Deflist', 'Footnote', 'TaskLists', 'TOC', 'Alert'
     ] });
-    return { html, meta };
+    return { html, meta, raw: content };
   }
 
-  async function loadContent(prepared?: { html: string; meta: DocumentFrontmatter | null }, options: OpenFileOptions = {}) {
+  async function loadContent(prepared?: PreparedDocument, options: OpenFileOptions = {}) {
       if (!filePath) return;
       const requestedPath = filePath;
       try {
         const rendered = prepared ?? renderReadingDocument(await readTextFile(requestedPath));
         if (requestedPath !== filePath) return;
+        lastRenderedRaw = rendered.raw;
         if (readingError?.path === requestedPath) readingError = null;
         markdownHtml = rendered.html;
         currentFrontmatter = rendered.meta;
@@ -815,12 +952,12 @@
               requestAnimationFrame(updateActiveHeader);
            }
            if (options.anchor !== undefined) {
-             if (!scrollToFragment(options.anchor)) {
+             if (!await scrollToFragment(options.anchor)) {
                window.scrollTo({ top: 0, behavior: 'instant' });
                showToast(t('reading.anchor_missing'));
              }
            } else if (options.search) {
-             scrollToSearchMatch(options.search.term, options.search.line);
+             await scrollToSearchMatch(options.search.term, options.search.line);
            } else if (options.position !== undefined) {
              const position = options.position;
              await nextFrame();
@@ -830,10 +967,15 @@
              if (findQuery.trim()) runInPageFind(findQuery, true);
              else clearFindState();
            }
+           applyAnnotatedBlockMarkers();
         }
         // Load local images and Mermaid diagrams without blocking navigation/tab interactivity.
         void loadRelativeImages(requestedPath).then(() => {
-          if (requestedPath === filePath) return drawDiagrams();
+          if (requestedPath === filePath) {
+            return drawDiagrams().then(() => {
+              if (requestedPath === filePath) applyAnnotatedBlockMarkers();
+            });
+          }
         });
       } catch (e: any) {
         if (requestedPath !== filePath) return;
@@ -964,8 +1106,18 @@
 
   function resetWorkspaceReadingState() {
     saveReadingProgress();
+    void flushReviewSave();
+    clearExternalRefreshTimer();
+    if (unwatch) { unwatch(); unwatch = null; }
     resetReadingHistory();
     closeFindBar(false);
+    dismissSelectionBar();
+    clearReviewToastState();
+    reviewPanelOpen = false;
+    activeReviewAnnotationId = null;
+    diffViewOpen = false;
+    currentDiff = null;
+    lastRenderedRaw = '';
     lightboxItem = null;
     externalMenuOpen = false;
     exportMenuOpen = false;
@@ -1062,9 +1214,7 @@
       await activateWorkspaceFolder(workspacePath);
       newWorkspaceOpen = false;
       await openSpecificFile(welcomePath);
-      toastMessage = `Welcome to ${name}`;
-      if (toastTimer) clearTimeout(toastTimer);
-      toastTimer = setTimeout(() => toastMessage = '', 2300);
+      showToast(`Welcome to ${name}`);
     } catch (error) {
       console.error('Failed to create workspace:', error);
       newWorkspaceError = t('workspace.create_failed');
@@ -1330,7 +1480,14 @@
   // Diagrams are drawn in the theme's colours, so redraw them when the theme changes.
   $effect(() => {
     void currentTheme;
-    untrack(() => { if (filePath) void drawDiagrams(); });
+    untrack(() => {
+      const targetPath = filePath;
+      if (targetPath) {
+        void drawDiagrams().then(() => {
+          if (filePath === targetPath) applyAnnotatedBlockMarkers();
+        });
+      }
+    });
   });
 
   async function copyArticleAsRichText() {
@@ -1462,8 +1619,12 @@
     setActiveHighlight(findMarks, next, reducedMotion);
   }
 
-  function openFindBar() {
+  async function openFindBar() {
     if (!filePath) return;
+    if (diffViewOpen) {
+      diffViewOpen = false;
+      await tick();
+    }
     if (!findBarOpen) {
       findReturnFocus = document.activeElement as HTMLElement | null;
       const selection = typeof window !== 'undefined' ? window.getSelection()?.toString() || '' : '';
@@ -1742,21 +1903,624 @@
   function clearToast() {
     toastMessage = '';
     toastAction = null;
+    activeToastTag = null;
+    pendingReviewUndo = null;
     if (toastTimer) {
       clearTimeout(toastTimer);
       toastTimer = null;
     }
   }
 
-  function showToast(message: string, options: { durationMs?: number; action?: { label: string; onClick: () => void } } = {}) {
+  function clearReviewToastState() {
+    pendingReviewUndo = null;
+    if (activeToastTag !== null) clearToast();
+  }
+
+  function showToast(
+    message: string,
+    options: {
+      durationMs?: number;
+      action?: { label: string; onClick: () => void };
+      tag?: 'review-copy' | 'review-undo' | null;
+    } = {}
+  ) {
     toastMessage = message;
     toastAction = options.action ?? null;
+    activeToastTag = options.tag ?? null;
+    if (activeToastTag !== 'review-undo') pendingReviewUndo = null;
     if (toastTimer) clearTimeout(toastTimer);
     toastTimer = setTimeout(() => {
       toastMessage = '';
       toastAction = null;
+      activeToastTag = null;
+      pendingReviewUndo = null;
       toastTimer = null;
     }, options.durationMs ?? 2300);
+  }
+
+  // ===== v0.13.0 AI Document Review Workbench (Annotations & Reading Diff) =====
+  async function loadReviewStoreIfExists() {
+    if (!('__TAURI_INTERNALS__' in window)) return;
+    try {
+      const hasFile = await exists('review-annotations.dat', { baseDir: BaseDirectory.AppData });
+      if (!hasFile) return;
+      reviewStore = await load('review-annotations.dat', { autoSave: false, defaults: {} });
+      const schemaVersion = await reviewStore.get('schemaVersion');
+      const files = await reviewStore.get('files');
+      reviewStoreData = parseReviewStoreData({ schemaVersion, files });
+    } catch (error) {
+      console.warn('[ReviewStore] Unable to read review-annotations.dat:', error);
+    }
+  }
+
+  function persistReviewStoreNow(): Promise<void> {
+    if (reviewSaveTimer) {
+      clearTimeout(reviewSaveTimer);
+      reviewSaveTimer = null;
+    }
+    if (!('__TAURI_INTERNALS__' in window)) return Promise.resolve();
+    const snapshot = $state.snapshot(reviewStoreData);
+    reviewSaveChain = reviewSaveChain.then(async () => {
+      try {
+        if (!reviewStore) {
+          reviewStore = await load('review-annotations.dat', { autoSave: false, defaults: {} });
+        }
+        await reviewStore.set('schemaVersion', REVIEW_STORE_SCHEMA_VERSION);
+        await reviewStore.set('files', snapshot.files);
+        await reviewStore.save();
+      } catch (error) {
+        console.error('[ReviewStore] Persist failed:', error);
+      }
+    });
+    return reviewSaveChain;
+  }
+
+  function scheduleReviewSave() {
+    if (reviewSaveTimer) clearTimeout(reviewSaveTimer);
+    reviewSaveTimer = setTimeout(() => {
+      reviewSaveTimer = null;
+      void persistReviewStoreNow();
+    }, 250);
+  }
+
+  function flushReviewSave(): Promise<void> {
+    if (!reviewSaveTimer) return reviewSaveChain;
+    return persistReviewStoreNow();
+  }
+
+  function clearExternalRefreshTimer() {
+    if (externalRefreshTimer) {
+      clearTimeout(externalRefreshTimer);
+      externalRefreshTimer = null;
+    }
+  }
+
+  function dismissSelectionBar() {
+    selectionBarMode = 'hidden';
+  }
+
+  function clampComposerPosition() {
+    if (typeof window === 'undefined') return;
+    const width = Math.min(340, window.innerWidth - 32);
+    const estHeight = 230;
+    const minTop = displayTabs.length > 1 ? 104 : 68;
+    const maxTop = Math.max(minTop, window.innerHeight - estHeight - 16);
+    selectionBarPos = {
+      left: Math.max(16, Math.min(window.innerWidth - width - 16, selectionBarPos.left)),
+      top: Math.max(minTop, Math.min(maxTop, selectionBarPos.top)),
+    };
+  }
+
+  function applyAnnotatedBlockMarkers() {
+    const article = document.querySelector('.md-reader__markdown-content');
+    if (!article) return;
+    for (const el of Array.from(article.querySelectorAll<HTMLElement>('.review-annotated-block'))) {
+      el.classList.remove('review-annotated-block', 'review-annotated-block--pulse');
+      delete el.dataset.reviewCount;
+      delete el.dataset.reviewBlockLine;
+    }
+    if (!reviewModeEnabled || !filePath) return;
+    const active = currentAnnotations.filter(a => !a.stale);
+    if (active.length === 0) return;
+
+    const blocks = collectLeafSourceBlocks(article);
+    if (blocks.length === 0) return;
+
+    const counts = new Map<HTMLElement, { count: number; firstLine: number }>();
+    for (const annotation of active) {
+      const covering = blocks
+        .filter(b => b.lineStart <= annotation.lineStart && annotation.lineStart <= b.lineEnd)
+        .sort((a, b) => (a.lineEnd - a.lineStart) - (b.lineEnd - b.lineStart));
+      let target = covering[0];
+      if (!target) {
+        target = [...blocks].sort(
+          (a, b) => Math.abs(a.lineStart - annotation.lineStart) - Math.abs(b.lineStart - annotation.lineStart)
+        )[0];
+      }
+      if (!target) continue;
+      const prev = counts.get(target.element);
+      if (prev) {
+        prev.count += 1;
+        prev.firstLine = Math.min(prev.firstLine, annotation.lineStart);
+      } else {
+        counts.set(target.element, { count: 1, firstLine: annotation.lineStart });
+      }
+    }
+
+    for (const [el, info] of counts.entries()) {
+      el.classList.add('review-annotated-block');
+      el.dataset.reviewCount = String(info.count);
+      el.dataset.reviewBlockLine = String(info.firstLine);
+    }
+  }
+
+  function reanchorCurrentDocumentAnnotations(immediateSave = false) {
+    if (!filePath || !currentCanonicalKey || !reviewModeEnabled) return;
+    const existing = reviewStoreData.files[currentCanonicalKey]?.annotations;
+    if (!existing || existing.length === 0) return;
+    const article = document.querySelector('.md-reader__markdown-content');
+    if (!article) return;
+
+    const blocks = collectLeafSourceBlocks(article).map(({ lineStart, lineEnd, text }) => ({ lineStart, lineEnd, text }));
+    const { annotations: next, changed } = reanchorAnnotations(existing, blocks);
+    if (changed) {
+      reviewStoreData = upsertFileAnnotations(reviewStoreData, currentCanonicalKey, filePath, next);
+      if (immediateSave) void persistReviewStoreNow();
+      else scheduleReviewSave();
+    }
+    applyAnnotatedBlockMarkers();
+  }
+
+  function handleReviewModeToggle() {
+    void syncStore();
+    if (!reviewModeEnabled) {
+      dismissSelectionBar();
+      clearReviewToastState();
+      reviewPanelOpen = false;
+      activeReviewAnnotationId = null;
+      if (diffViewOpen) void exitDiffView({ restoreScroll: true });
+      currentDiff = null;
+      if (filePath && currentCanonicalKey && lastRenderedRaw !== '') {
+        diffSnapshots.advanceBaseline(currentCanonicalKey, lastRenderedRaw);
+      }
+      applyAnnotatedBlockMarkers();
+    } else if (filePath) {
+      reanchorCurrentDocumentAnnotations(false);
+    }
+  }
+
+  function openReviewPanel() {
+    if (!reviewModeEnabled || currentAnnotations.length === 0) return;
+    reviewPanelOpen = true;
+    knowledgeEchoExpanded = false;
+    drawerOpen = false;
+  }
+
+  function toggleReviewPanel() {
+    if (reviewPanelOpen) reviewPanelOpen = false;
+    else openReviewPanel();
+  }
+
+  function openEchoDesktop() {
+    reviewPanelOpen = false;
+    knowledgeEchoExpanded = true;
+  }
+
+  function handleArticlePointerDown(event: PointerEvent) {
+    const target = event.target as HTMLElement | null;
+    if (target?.closest('.review-floating-bar, .review-popover')) return;
+    if (selectionBarMode === 'pill') {
+      dismissSelectionBar();
+    } else if (selectionBarMode === 'composer' && !selectionBarRef?.hasDraftText()) {
+      dismissSelectionBar();
+    }
+
+    if (event.button !== 0 || !target?.closest('.md-reader__markdown-content')) {
+      articlePointerDown.active = false;
+      return;
+    }
+    articlePointerDown = {
+      active: true,
+      x: event.clientX,
+      y: event.clientY,
+      prevSel: window.getSelection()?.toString() ?? '',
+    };
+  }
+
+  function handleArticlePointerUp(event: PointerEvent) {
+    if (!articlePointerDown.active || event.button !== 0) return;
+    const dx = event.clientX - articlePointerDown.x;
+    const dy = event.clientY - articlePointerDown.y;
+    const moved = Math.hypot(dx, dy) >= 5;
+    const prevSel = articlePointerDown.prevSel;
+    articlePointerDown.active = false;
+
+    const selNow = window.getSelection();
+    const curSel = selNow && !selNow.isCollapsed ? selNow.toString() : '';
+    if (curSel && (moved || curSel !== prevSel)) {
+      suppressNextArticleClickUntil = performance.now() + 260;
+    }
+
+    if (reviewModeEnabled && !showDiffBody && filePath) {
+      requestAnimationFrame(() => evaluateArticleSelection());
+    }
+  }
+
+  function handleDocumentSelectionChange() {
+    if (selectionBarMode !== 'pill') return;
+    const sel = window.getSelection();
+    if (!sel || sel.isCollapsed) dismissSelectionBar();
+  }
+
+  function computeSelectionSourceLines(article: Element, range: Range): { lineStart: number; lineEnd: number } {
+    const leafBlocks = collectLeafSourceBlocks(article);
+    const hitRanges: Array<{ lineStart: number; lineEnd: number }> = [];
+
+    for (const block of leafBlocks) {
+      try {
+        if (!range.intersectsNode(block.element)) continue;
+        // Verify the intersection actually selects non-empty text (guards triple-click endOffset === 0 on next <p>).
+        const sub = document.createRange();
+        sub.selectNodeContents(block.element);
+        if (range.compareBoundaryPoints(Range.START_TO_START, sub) > 0) {
+          sub.setStart(range.startContainer, range.startOffset);
+        }
+        if (range.compareBoundaryPoints(Range.END_TO_END, sub) < 0) {
+          sub.setEnd(range.endContainer, range.endOffset);
+        }
+        if (!sub.collapsed && extractCleanTextFromFragment(sub.cloneContents()).length > 0) {
+          hitRanges.push({ lineStart: block.lineStart, lineEnd: block.lineEnd });
+        }
+      } catch {
+        // Ignore detached/range errors.
+      }
+    }
+
+    if (hitRanges.length > 0) {
+      return {
+        lineStart: Math.min(...hitRanges.map(r => r.lineStart)),
+        lineEnd: Math.max(...hitRanges.map(r => r.lineEnd)),
+      };
+    }
+
+    const startEl = range.startContainer.nodeType === Node.ELEMENT_NODE
+      ? (range.startContainer as Element)
+      : range.startContainer.parentElement;
+    const endEl = range.endContainer.nodeType === Node.ELEMENT_NODE
+      ? (range.endContainer as Element)
+      : range.endContainer.parentElement;
+    const startBlock = startEl?.closest<HTMLElement>('[data-source-start]');
+    const endBlock = (range.endOffset === 0 && endEl !== startEl)
+      ? startBlock
+      : (endEl?.closest<HTMLElement>('[data-source-start]') ?? startBlock);
+
+    const s = Number(startBlock?.dataset.sourceStart);
+    const e = Number(endBlock?.dataset.sourceEnd || endBlock?.dataset.sourceStart || s);
+    if (Number.isFinite(s) && s >= 1) {
+      return { lineStart: s, lineEnd: Number.isFinite(e) && e >= s ? e : s };
+    }
+    return { lineStart: 1, lineEnd: 1 };
+  }
+
+  function evaluateArticleSelection() {
+    if (!reviewModeEnabled || showDiffBody || !filePath || selectionBarMode === 'composer') return;
+    const sel = window.getSelection();
+    if (!sel || sel.isCollapsed || sel.rangeCount === 0) {
+      if (selectionBarMode === 'pill') dismissSelectionBar();
+      return;
+    }
+    const article = document.querySelector('.md-reader__markdown-content');
+    if (!article) return;
+
+    const range = sel.getRangeAt(0);
+    const ancestorEl = range.commonAncestorContainer.nodeType === Node.ELEMENT_NODE
+      ? (range.commonAncestorContainer as Element)
+      : range.commonAncestorContainer.parentElement;
+    if (!ancestorEl || !article.contains(ancestorEl)) {
+      if (selectionBarMode === 'pill') dismissSelectionBar();
+      return;
+    }
+
+    // Do not trigger fine selection inside a single Mermaid diagram SVG.
+    const startEl = range.startContainer.nodeType === Node.ELEMENT_NODE
+      ? (range.startContainer as Element)
+      : range.startContainer.parentElement;
+    const endEl = range.endContainer.nodeType === Node.ELEMENT_NODE
+      ? (range.endContainer as Element)
+      : range.endContainer.parentElement;
+    const startMermaid = startEl?.closest('.mermaid-diagram');
+    if (startMermaid && startMermaid === endEl?.closest('.mermaid-diagram')) {
+      dismissSelectionBar();
+      return;
+    }
+
+    const cleaned = extractCleanTextFromFragment(range.cloneContents());
+    const { quote, truncated } = normalizeQuoteText(cleaned);
+    if (!quote) {
+      dismissSelectionBar();
+      return;
+    }
+
+    const { lineStart, lineEnd } = computeSelectionSourceLines(article, range);
+    let rect = range.getBoundingClientRect();
+    if (rect.width === 0 && rect.height === 0) {
+      const rects = range.getClientRects();
+      if (rects.length > 0) rect = rects[0];
+    }
+    if (rect.width === 0 && rect.height === 0) return;
+
+    const pillWidth = 112;
+    const pillHeight = 34;
+    const centerX = rect.left + rect.width / 2;
+    const minTop = displayTabs.length > 1 ? 104 : 68;
+    const left = Math.max(16, Math.min(window.innerWidth - pillWidth - 16, centerX - pillWidth / 2));
+    const top = rect.top - pillHeight - 8 >= minTop
+      ? rect.top - pillHeight - 8
+      : Math.min(window.innerHeight - pillHeight - 16, rect.bottom + 8);
+
+    pendingSelection = { lineStart, lineEnd, quote, quoteTruncated: truncated };
+    selectionBarPos = { left, top };
+    selectionBarMode = 'pill';
+  }
+
+  function openSelectionComposer() {
+    const width = Math.min(340, window.innerWidth - 32);
+    const estHeight = 236;
+    const minTop = displayTabs.length > 1 ? 104 : 68;
+    const left = Math.max(16, Math.min(window.innerWidth - width - 16, selectionBarPos.left - (width - 112) / 2));
+    const preferredTop = selectionBarPos.top + 38;
+    const top = preferredTop + estHeight <= window.innerHeight - 16
+      ? Math.max(minTop, preferredTop)
+      : Math.max(minTop, window.innerHeight - estHeight - 16);
+    selectionBarPos = { left, top };
+    selectionBarMode = 'composer';
+  }
+
+  function saveNewAnnotation(comment: string) {
+    if (!filePath || !currentCanonicalKey) return;
+    clearReviewToastState();
+    const id = `rev-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    const nextItem: ReviewAnnotation = {
+      id,
+      filePath,
+      lineStart: pendingSelection.lineStart,
+      lineEnd: pendingSelection.lineEnd,
+      quote: pendingSelection.quote,
+      ...(pendingSelection.quoteTruncated ? { quoteTruncated: true } : {}),
+      comment,
+      createdAt: Date.now(),
+    };
+    const nextList = [...currentAnnotations, nextItem];
+    reviewStoreData = upsertFileAnnotations(reviewStoreData, currentCanonicalKey, filePath, nextList);
+    dismissSelectionBar();
+    window.getSelection()?.removeAllRanges();
+    activeReviewAnnotationId = id;
+    openReviewPanel();
+    applyAnnotatedBlockMarkers();
+    void persistReviewStoreNow();
+  }
+
+  function updateAnnotationComment(id: string, comment: string) {
+    if (!filePath || !currentCanonicalKey) return;
+    const nextList = currentAnnotations.map(a => a.id === id ? { ...a, comment } : a);
+    reviewStoreData = upsertFileAnnotations(reviewStoreData, currentCanonicalKey, filePath, nextList);
+    void persistReviewStoreNow();
+  }
+
+  function deleteAnnotation(id: string) {
+    if (!filePath || !currentCanonicalKey) return;
+    const nextList = currentAnnotations.filter(a => a.id !== id);
+    reviewStoreData = upsertFileAnnotations(reviewStoreData, currentCanonicalKey, filePath, nextList);
+    if (nextList.length === 0) {
+      reviewPanelOpen = false;
+      activeReviewAnnotationId = null;
+    }
+    applyAnnotatedBlockMarkers();
+    void persistReviewStoreNow();
+  }
+
+  function clearAnnotationsForCurrentDoc(expectedCanonicalKey = currentCanonicalKey) {
+    if (!filePath || !currentCanonicalKey || currentCanonicalKey !== expectedCanonicalKey) return;
+    const prev = [...currentAnnotations];
+    if (prev.length === 0) return;
+
+    const targetKey = currentCanonicalKey;
+    const targetPath = filePath;
+    reviewStoreData = upsertFileAnnotations(reviewStoreData, targetKey, targetPath, []);
+    reviewPanelOpen = false;
+    activeReviewAnnotationId = null;
+    applyAnnotatedBlockMarkers();
+    void persistReviewStoreNow();
+
+    if (prev.length >= 2) {
+      pendingReviewUndo = { canonicalKey: targetKey, filePath: targetPath, annotations: prev };
+      showToast(`${t('review.cleared_toast_prefix')}${prev.length}${t('review.cleared_toast_suffix')}`, {
+        durationMs: 5000,
+        tag: 'review-undo',
+        action: {
+          label: t('review.undo'),
+          onClick: () => undoClearAnnotations(targetKey),
+        },
+      });
+    } else {
+      clearReviewToastState();
+    }
+  }
+
+  function undoClearAnnotations(expectedCanonicalKey: string) {
+    if (!pendingReviewUndo || pendingReviewUndo.canonicalKey !== expectedCanonicalKey) return;
+    if (currentCanonicalKey !== expectedCanonicalKey) return;
+    const snapshot = pendingReviewUndo;
+    clearToast();
+    reviewStoreData = upsertFileAnnotations(
+      reviewStoreData,
+      snapshot.canonicalKey,
+      snapshot.filePath,
+      snapshot.annotations,
+    );
+    void persistReviewStoreNow();
+    reanchorCurrentDocumentAnnotations(false);
+    applyAnnotatedBlockMarkers();
+  }
+
+  async function copyReviewPrompt() {
+    if (!filePath || !currentCanonicalKey || currentAnnotations.length === 0) return;
+    const displayPath = resolveReviewDisplayPath(filePath, folderPath, currentPlatform);
+    const prompt = formatReviewPrompt(currentAnnotations, displayPath);
+    if (!prompt) return;
+    const targetKey = currentCanonicalKey;
+    const count = currentAnnotations.length;
+    try {
+      if ('__TAURI_INTERNALS__' in window) {
+        await writeClipboardText(prompt);
+      } else if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(prompt);
+      }
+      showToast(`${t('review.copied_toast_prefix')}${count}${t('review.copied_toast_suffix')}`, {
+        durationMs: 5000,
+        tag: 'review-copy',
+        action: {
+          label: t('review.clear_round_action'),
+          onClick: () => clearAnnotationsForCurrentDoc(targetKey),
+        },
+      });
+    } catch (error) {
+      console.error('Copy review prompt failed:', error);
+      showToast(t('review.copy_failed'));
+    }
+  }
+
+  async function jumpToAnnotation(annotation: ReviewAnnotation) {
+    activeReviewAnnotationId = annotation.id;
+    if (annotation.stale) return;
+    if (compactEchoMode) reviewPanelOpen = false;
+    if (diffViewOpen) {
+      diffViewOpen = false;
+      await tick();
+    }
+    const article = document.querySelector('.md-reader__markdown-content');
+    if (!article) return;
+    const blocks = collectLeafSourceBlocks(article);
+    const covering = blocks
+      .filter(b => b.lineStart <= annotation.lineStart && annotation.lineStart <= b.lineEnd)
+      .sort((a, b) => (a.lineEnd - a.lineStart) - (b.lineEnd - b.lineStart));
+    const target = covering[0]
+      ?? [...blocks].sort((a, b) => Math.abs(a.lineStart - annotation.lineStart) - Math.abs(b.lineStart - annotation.lineStart))[0];
+    if (!target) return;
+    target.element.scrollIntoView({ behavior: reducedMotion ? 'instant' : 'smooth', block: 'center' });
+    target.element.classList.remove('review-annotated-block--pulse');
+    void target.element.offsetWidth;
+    target.element.classList.add('review-annotated-block--pulse');
+  }
+
+  function enterDiffView() {
+    if (!currentDiff || currentDiff.tooLarge || !reviewModeEnabled) return;
+    closeFindBar(false);
+    dismissSelectionBar();
+    window.getSelection()?.removeAllRanges();
+    preDiffScrollY = Math.round(window.scrollY);
+    diffViewOpen = true;
+    window.scrollTo({ top: 0, behavior: 'instant' });
+  }
+
+  async function exitDiffView(options: { restoreScroll?: boolean } = {}) {
+    if (!diffViewOpen) return;
+    diffViewOpen = false;
+    if (options.restoreScroll) {
+      const targetY = preDiffScrollY;
+      await tick();
+      window.scrollTo({ top: targetY, behavior: 'instant' });
+    }
+  }
+
+  function toggleDiffView() {
+    if (diffViewOpen) void exitDiffView({ restoreScroll: true });
+    else enterDiffView();
+  }
+
+  function markDiffAsRead() {
+    if (!filePath || !currentCanonicalKey) return;
+    diffSnapshots.advanceBaseline(currentCanonicalKey, lastRenderedRaw);
+    currentDiff = null;
+    if (diffViewOpen) void exitDiffView({ restoreScroll: true });
+  }
+
+  function scheduleExternalRefresh(targetPath: string) {
+    clearExternalRefreshTimer();
+    externalRefreshTimer = setTimeout(() => {
+      externalRefreshTimer = null;
+      void checkExternalDiskChange(targetPath);
+    }, 150);
+  }
+
+  async function checkExternalDiskChange(targetPath: string) {
+    if (!targetPath || filePath !== targetPath || navigating) return;
+    if (refreshInFlight) {
+      refreshPending = true;
+      return;
+    }
+    refreshInFlight = true;
+    const navReq = navigationRequest;
+    try {
+      let diskRaw: string;
+      try {
+        diskRaw = await readTextFile(targetPath);
+      } catch (error) {
+        if (filePath === targetPath && navigationRequest === navReq) {
+          diffViewOpen = false;
+          readingError = { path: targetPath, options: {} };
+        }
+        console.warn('External file read failed:', error);
+        return;
+      }
+      if (filePath !== targetPath || navigationRequest !== navReq) return;
+
+      // Transient 0-byte write guard (non-atomic truncate + write).
+      if (diskRaw === '' && lastRenderedRaw !== '') {
+        await new Promise(resolve => setTimeout(resolve, 150));
+        if (filePath !== targetPath || navigationRequest !== navReq) return;
+        try {
+          diskRaw = await readTextFile(targetPath);
+        } catch {
+          return;
+        }
+        if (filePath !== targetPath || navigationRequest !== navReq) return;
+      }
+
+      if (diskRaw === lastRenderedRaw) return;
+
+      const key = canonicalAnnotationPath(targetPath, currentPlatform);
+      const baseline = diffSnapshots.ensureBaseline(key, lastRenderedRaw);
+      const savedScrollY = window.scrollY;
+      markSeen(targetPath);
+      await loadContent(renderReadingDocument(diskRaw), diffViewOpen ? {} : { position: savedScrollY });
+      if (filePath !== targetPath || navigationRequest !== navReq) return;
+      void syncStore();
+
+      if (reviewModeEnabled) {
+        const diff = computeReadingDiff(baseline, diskRaw);
+        if (!diff.hasChanges) {
+          currentDiff = null;
+          diffViewOpen = false;
+        } else {
+          currentDiff = diff;
+          if (diff.tooLarge) diffViewOpen = false;
+        }
+        reanchorCurrentDocumentAnnotations(false);
+      } else {
+        diffSnapshots.advanceBaseline(key, diskRaw);
+        currentDiff = null;
+        diffViewOpen = false;
+      }
+    } finally {
+      refreshInFlight = false;
+      if (refreshPending) {
+        refreshPending = false;
+        if (filePath === targetPath && navigationRequest === navReq) {
+          void checkExternalDiskChange(targetPath);
+        }
+      }
+    }
   }
 
   function rememberCurrentVisit() {
@@ -1817,8 +2581,11 @@
     if (!options.history) rememberCurrentVisit();
     const request = ++navigationRequest;
     navigating = true;
+    clearExternalRefreshTimer();
+    dismissSelectionBar();
+    clearReviewToastState();
     try {
-      let rendered: { html: string; meta: DocumentFrontmatter | null };
+      let rendered: PreparedDocument;
       try {
         // Commit navigation only after the new file can actually be read and rendered.
         rendered = renderReadingDocument(await readTextFile(path));
@@ -1833,13 +2600,27 @@
       readingError = null;
       if (unwatch) { unwatch(); unwatch = null; }
       if (compactEchoMode) knowledgeEchoExpanded = false;
+      reviewPanelOpen = false;
+      activeReviewAnnotationId = null;
+      diffViewOpen = false;
       standaloneFilePath = standalone ? path : '';
       filePath = path;
+      const key = canonicalAnnotationPath(path, currentPlatform);
+      const baseline = diffSnapshots.ensureBaseline(key, rendered.raw);
+      if (reviewModeEnabled && baseline !== rendered.raw) {
+        const diff = computeReadingDiff(baseline, rendered.raw);
+        currentDiff = diff.hasChanges ? diff : null;
+      } else {
+        currentDiff = null;
+      }
       if ('__TAURI_INTERNALS__' in window) void getCurrentWindow().setTitle(filePath.split(/[/\\]/).pop() || t('misc.reader_title'));
       recentFiles = [path, ...recentFiles.filter(item => item !== path)].slice(0, 8);
       markSeen(path);
       await loadContent(rendered, { ...options, position: options.position ?? readingProgress[path]?.position ?? 0 });
       if (request !== navigationRequest) return false;
+      if (reviewModeEnabled) {
+        reanchorCurrentDocumentAnnotations(false);
+      }
       await nextFrame();
       if (request !== navigationRequest) return false;
     } finally {
@@ -1854,13 +2635,33 @@
     syncStore();
 
     try {
-      const stopWatching = await watch(path, () => {
+      const targetKey = canonicalAnnotationPath(path, currentPlatform);
+      const targetBase = canonicalBasename(path, currentPlatform);
+      const parentDir = parentDirectory(path);
+      const onWatchEvent = (event: any) => {
         if (filePath !== path) return;
-        // The reader is looking at this note, so the edit has been seen.
-        markSeen(path);
-        void loadContent();
-        void syncStore();
-      }, { delayMs: 100 });
+        const type = event?.type;
+        if (type && typeof type === 'object' && 'access' in type) return;
+        const paths: string[] = Array.isArray(event?.paths) ? event.paths : [];
+        if (paths.length > 0) {
+          const matched = paths.some(p =>
+            canonicalAnnotationPath(p, currentPlatform) === targetKey ||
+            canonicalBasename(p, currentPlatform) === targetBase
+          );
+          if (!matched) return;
+        }
+        scheduleExternalRefresh(path);
+      };
+      let stopWatching: (() => void) | null = null;
+      if (parentDir) {
+        try {
+          stopWatching = await watch(parentDir, onWatchEvent, { recursive: false, delayMs: 150 });
+        } catch {
+          stopWatching = await watch(path, onWatchEvent, { delayMs: 150 });
+        }
+      } else {
+        stopWatching = await watch(path, onWatchEvent, { delayMs: 150 });
+      }
       if (request === navigationRequest) unwatch = stopWatching;
       else stopWatching();
     } catch (e) {
@@ -1953,6 +2754,7 @@
   function openEchoPeek() {
     echoReturnFocus = document.activeElement as HTMLElement;
     echoPeekScroll = window.scrollY;
+    reviewPanelOpen = false;
     knowledgeEchoExpanded = true;
   }
 
@@ -1997,32 +2799,24 @@
   function markEchoHelpful(echo: KnowledgeEcho) {
     const preference = echoPreferences[echoPreferenceKey(filePath, echo.file_path)];
     void updateEchoPreference(echo.file_path, { helpfulCount: (preference?.helpfulCount || 0) + 1 });
-    toastMessage = t('echo.helpful_toast');
-    if (toastTimer) clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => toastMessage = '', 2300);
+    showToast(t('echo.helpful_toast'));
   }
 
   function snoozeKnowledgeEcho(echo: KnowledgeEcho) {
     void updateEchoPreference(echo.file_path, { snoozedUntil: Date.now() + 7 * 86400000 });
     removeCurrentEcho();
-    toastMessage = t('echo.snoozed_toast');
-    if (toastTimer) clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => toastMessage = '', 2300);
+    showToast(t('echo.snoozed_toast'));
   }
 
   function dismissKnowledgeEcho(echo: KnowledgeEcho) {
     void updateEchoPreference(echo.file_path, { dismissed: true });
     removeCurrentEcho();
-    toastMessage = t('echo.dismissed_toast');
-    if (toastTimer) clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => toastMessage = '', 2300);
+    showToast(t('echo.dismissed_toast'));
   }
 
   function resetKnowledgeEchoes() {
     echoPreferences = {};
-    toastMessage = t('echo.reset_toast');
-    if (toastTimer) clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => toastMessage = '', 2300);
+    showToast(t('echo.reset_toast'));
     syncStore();
     if (filePath) void loadKnowledgeEchoes(filePath);
   }
@@ -2052,14 +2846,12 @@
     pinnedFiles = wasPinned
       ? pinnedFiles.filter(item => item !== path)
       : [path, ...pinnedFiles];
-    toastMessage = wasPinned ? t('workspace.unpinned_toast') : t('workspace.pinned_toast');
-    if (toastTimer) clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => toastMessage = '', 2300);
+    showToast(wasPinned ? t('workspace.unpinned_toast') : t('workspace.pinned_toast'));
     syncStore();
   }
 
   function saveReadingProgress() {
-    if (!filePath || navigating) return;
+    if (!filePath || navigating || diffViewOpen) return;
     updateActiveHeader();
     readingProgress = {
       ...readingProgress,
@@ -2078,11 +2870,15 @@
   function openGlobalSearch() {
     if (globalSearchOpen || newWorkspaceOpen) return;
     if (!folderPath || isStandaloneFile) {
+      reviewPanelOpen = false;
       drawerOpen = true;
       return;
     }
     searchReturnFocus = compactEchoMode && knowledgeEchoExpanded ? (echoTrigger || null) : document.activeElement as HTMLElement;
-    if (compactEchoMode) knowledgeEchoExpanded = false;
+    if (compactEchoMode) {
+      knowledgeEchoExpanded = false;
+      reviewPanelOpen = false;
+    }
     drawerOpen = false;
     globalSearchOpen = true;
     tick().then(() => globalSearchInput?.focus());
@@ -2168,7 +2964,11 @@
     activeHeaderId = activeHeading.id;
   }
 
-  function scrollToSearchMatch(term: string, line = 0) {
+  async function scrollToSearchMatch(term: string, line = 0) {
+    if (diffViewOpen) {
+      diffViewOpen = false;
+      await tick();
+    }
     const article = document.querySelector('.md-reader__markdown-content');
     const terms = splitSearchTerms(term);
     if (!article || terms.length === 0) return;
@@ -2361,9 +3161,7 @@
         lastHelpfulDay: today
       }
     };
-    toastMessage = t('daily_echo.helpful_toast');
-    if (toastTimer) clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => toastMessage = '', 2300);
+    showToast(t('daily_echo.helpful_toast'));
     syncStore();
   }
 
@@ -2377,9 +3175,7 @@
       }
     };
     dailyEchoReflectionOpen = false;
-    toastMessage = t('daily_echo.context_saved_toast');
-    if (toastTimer) clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => toastMessage = '', 2300);
+    showToast(t('daily_echo.context_saved_toast'));
     syncStore();
   }
 
@@ -2390,9 +3186,7 @@
     };
     dailyEchoFinishedDay = currentDayKey;
     finishDailyEcho();
-    toastMessage = days === 1 ? t('rediscovery.skipped_toast') : t('rediscovery.snoozed_toast');
-    if (toastTimer) clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => toastMessage = '', 2300);
+    showToast(days === 1 ? t('rediscovery.skipped_toast') : t('rediscovery.snoozed_toast'));
     syncStore();
   }
 
@@ -2403,9 +3197,7 @@
     };
     dailyEchoFinishedDay = currentDayKey;
     finishDailyEcho();
-    toastMessage = t('rediscovery.dismissed_toast');
-    if (toastTimer) clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => toastMessage = '', 2300);
+    showToast(t('rediscovery.dismissed_toast'));
     syncStore();
   }
 
@@ -2429,9 +3221,7 @@
       })
     );
     dailyEchoFinishedDay = '';
-    toastMessage = t('rediscovery.reset_toast');
-    if (toastTimer) clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => toastMessage = '', 2300);
+    showToast(t('rediscovery.reset_toast'));
     syncStore();
   }
 
@@ -2474,7 +3264,16 @@
       if (filePath) addReadingVisit('');
     }
     navigationRequest += 1;
+    void flushReviewSave();
+    clearExternalRefreshTimer();
     closeFindBar(false);
+    dismissSelectionBar();
+    clearReviewToastState();
+    reviewPanelOpen = false;
+    activeReviewAnnotationId = null;
+    diffViewOpen = false;
+    currentDiff = null;
+    lastRenderedRaw = '';
     lightboxItem = null;
     externalMenuOpen = false;
     readingError = null;
@@ -2501,7 +3300,16 @@
     startFreshTabs();
     tabUndoStack = [];
     tabMenu = null;
+    void flushReviewSave();
+    clearExternalRefreshTimer();
     closeFindBar(false);
+    dismissSelectionBar();
+    clearReviewToastState();
+    reviewPanelOpen = false;
+    activeReviewAnnotationId = null;
+    diffViewOpen = false;
+    currentDiff = null;
+    lastRenderedRaw = '';
     lightboxItem = null;
     externalMenuOpen = false;
     workspaceSwitcherOpen = false;
@@ -2553,13 +3361,21 @@
     }
   }
 
-  function scrollTo(id: string) {
+  async function scrollTo(id: string) {
+    if (diffViewOpen) {
+      diffViewOpen = false;
+      await tick();
+    }
     activeHeaderId = id;
     const el = document.getElementById(id);
     if (el) el.scrollIntoView({ behavior: reducedMotion ? 'instant' : 'smooth' });
   }
 
-  function scrollToFragment(fragment: string) {
+  async function scrollToFragment(fragment: string) {
+    if (diffViewOpen) {
+      diffViewOpen = false;
+      await tick();
+    }
     if (!fragment) {
       window.scrollTo({ top: 0, behavior: reducedMotion ? 'instant' : 'smooth' });
       return true;
@@ -2580,7 +3396,7 @@
     // auxclick only matters for the middle button (open a note link in a new tab).
     if (e.type === 'auxclick' && (e.button !== 1 || !target.closest('a'))) return;
     
-    // 1. Handle Code Copy
+    // 1. Handle Code Copy (never blocked by drag-selection guard)
     const copyBtn = target.closest('.md-reader__btn--copy');
     if (copyBtn) {
       const codeBlock = copyBtn.previousElementSibling;
@@ -2597,6 +3413,33 @@
         }
       }
       return;
+    }
+
+    // 2. Suppress accidental click immediately following a real drag-selection gesture.
+    if (e.type === 'click' && performance.now() <= suppressNextArticleClickUntil) {
+      suppressNextArticleClickUntil = 0;
+      e.preventDefault();
+      e.stopPropagation();
+      return;
+    }
+
+    // 3. Clicking the left gutter indicator/badge of an annotated leaf block opens the review panel.
+    if (e.type === 'click' && reviewModeEnabled && !target.closest('a, button')) {
+      const annotatedBlock = target.closest<HTMLElement>('.review-annotated-block');
+      if (annotatedBlock) {
+        const relX = e.clientX - annotatedBlock.getBoundingClientRect().left;
+        if (relX >= -28 && relX <= 4) {
+          const blockLine = Number(annotatedBlock.dataset.reviewBlockLine);
+          const match = currentAnnotations.find(a => !a.stale && a.lineStart === blockLine) ?? currentAnnotations[0];
+          if (match) {
+            e.preventDefault();
+            e.stopPropagation();
+            activeReviewAnnotationId = match.id;
+            openReviewPanel();
+            return;
+          }
+        }
+      }
     }
 
     // Classify schemes before filesystem resolution; fragments are not filenames.
@@ -2637,10 +3480,10 @@
         }
         try {
           if (resolved.kind === 'anchor') {
-            if (!scrollToFragment(resolved.fragment)) showToast(t('reading.anchor_missing'));
+            if (!await scrollToFragment(resolved.fragment)) showToast(t('reading.anchor_missing'));
           } else if (resolved.kind === 'file') {
             if (normalizedPath(resolved.path) === normalizedPath(filePath) && resolved.fragment !== undefined) {
-              if (!scrollToFragment(resolved.fragment)) showToast(t('reading.anchor_missing'));
+              if (!await scrollToFragment(resolved.fragment)) showToast(t('reading.anchor_missing'));
             } else if (opensInNewTab(e)) {
               tabsDiscovered = true;
               await openInNewTab(resolved.path, { anchor: resolved.fragment });
@@ -2664,11 +3507,11 @@
       try {
         if (link.kind === 'external') await openUrl(link.url);
         else if (link.kind === 'anchor') {
-          if (!scrollToFragment(link.fragment)) showToast(t('reading.anchor_missing'));
+          if (!await scrollToFragment(link.fragment)) showToast(t('reading.anchor_missing'));
         } else if (link.kind === 'markdown') {
           const resolved = await resolve(await dirname(filePath), link.path);
           if (normalizedPath(resolved) === normalizedPath(filePath) && link.fragment !== undefined) {
-            if (!scrollToFragment(link.fragment)) showToast(t('reading.anchor_missing'));
+            if (!await scrollToFragment(link.fragment)) showToast(t('reading.anchor_missing'));
           } else if (opensInNewTab(e)) {
             tabsDiscovered = true;
             await openInNewTab(resolved, { anchor: link.fragment });
@@ -2911,8 +3754,30 @@
       <span class="reading-toolbar__divider" aria-hidden="true"></span>
       <button disabled={navigating || readingHistoryIndex === 0} aria-label={t('navigation.back')} title={t('navigation.back') + ' · Alt + ←'} onclick={() => navigateReadingHistory(-1)}>←</button>
       <button disabled={navigating || readingHistoryIndex >= readingHistory.length - 1} aria-label={t('navigation.forward')} title={t('navigation.forward') + ' · Alt + →'} onclick={() => navigateReadingHistory(1)}>→</button>
-      {#if filePath && (compactEchoMode || !knowledgeEchoExpanded) && knowledgeEchoes.length > 0}
-        <button bind:this={echoTrigger} class="reading-toolbar__echo" onclick={() => compactEchoMode ? openEchoPeek() : knowledgeEchoExpanded = true} aria-label={compactEchoLabel()} aria-haspopup={compactEchoMode ? 'dialog' : undefined} aria-controls={compactEchoMode ? 'echo-peek' : 'echo-sidebar-content'} aria-expanded={knowledgeEchoExpanded}><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M7 5a9 9 0 0 0 0 14M17 5a9 9 0 0 1 0 14"/></svg><span>{t('echo.title')}</span><small>{knowledgeEchoes.length}</small></button>
+      {#if filePath && (compactEchoMode || activeRightRail !== 'echo') && knowledgeEchoes.length > 0}
+        <button bind:this={echoTrigger} class="reading-toolbar__echo" onclick={() => compactEchoMode ? openEchoPeek() : openEchoDesktop()} aria-label={compactEchoLabel()} aria-haspopup={compactEchoMode ? 'dialog' : undefined} aria-controls={compactEchoMode ? 'echo-peek' : 'echo-sidebar-content'} aria-expanded={activeRightRail === 'echo'}><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M7 5a9 9 0 0 0 0 14M17 5a9 9 0 0 1 0 14"/></svg><span>{t('echo.title')}</span><small>{knowledgeEchoes.length}</small></button>
+      {/if}
+      {#if filePath && !readingError && reviewModeEnabled && currentAnnotations.length > 0}
+        <button
+          class="reading-toolbar__review"
+          class:reading-toolbar__review--active={reviewPanelOpen}
+          onclick={toggleReviewPanel}
+          aria-pressed={reviewPanelOpen}
+          title={t('review.panel_title')}
+        >
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+          <span class="reading-toolbar__review-label">{t('review.toolbar_btn')}</span>
+          <small>{currentAnnotations.length}</small>
+        </button>
+        <button
+          class="reading-toolbar__copy-review"
+          onclick={copyReviewPrompt}
+          title={`${t('review.copy_btn')} (${isMac ? '⌥⌘C' : 'Ctrl+Alt+C'})`}
+        >
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+          <span class="reading-toolbar__review-label">{t('review.copy_btn')}</span>
+          <small>({currentAnnotations.length})</small>
+        </button>
       {/if}
       <button class="reading-toolbar__search" onclick={openGlobalSearch} disabled={!folderPath || isStandaloneFile} title={t('search.title')}>{t('search.title')} <kbd>⌘ / Ctrl K</kbd></button>
       {#if filePath && !readingError}
@@ -3136,7 +4001,7 @@
       </div>
     {:else}
       {#if isStandaloneFile}
-        <div class="reading-context reading-context--standalone" style:--reader-max-width={typographyVars['--reader-max-width']} style:--reader-shell-width={typographyVars['--reader-shell-width']}>
+        <div class:reading-context--with-echo={showDesktopRightRail} class="reading-context reading-context--standalone" style:--reader-max-width={typographyVars['--reader-max-width']} style:--reader-shell-width={typographyVars['--reader-shell-width']}>
           <span>⌁ {t('workspace.standalone')}</span>
           <span>{sourceName(filePath)}</span>
           <div class="reading-context__actions">
@@ -3145,10 +4010,10 @@
           </div>
         </div>
       {:else if folderPath}
-        <div class:reading-context--with-echo={!compactEchoMode && knowledgeEchoExpanded && (knowledgeEchoLoading || knowledgeEchoes.length > 0)} class="reading-context" style:--reader-max-width={typographyVars['--reader-max-width']} style:--reader-shell-width={typographyVars['--reader-shell-width']}><button class="reading-context__home" onclick={() => openWorkspaceHome()}>⌂ {workspaceName}</button><span>/</span><span>{filePath.replace(folderPath, '').replace(/^\//, '')}</span><button onclick={() => togglePin(filePath)} class:active={pinnedFiles.includes(filePath)}>{pinnedFiles.includes(filePath) ? '✦ ' + t('workspace.unpin') : '✧ ' + t('workspace.pin')}</button></div>
+        <div class:reading-context--with-echo={showDesktopRightRail} class="reading-context" style:--reader-max-width={typographyVars['--reader-max-width']} style:--reader-shell-width={typographyVars['--reader-shell-width']}><button class="reading-context__home" onclick={() => openWorkspaceHome()}>⌂ {workspaceName}</button><span>/</span><span>{filePath.replace(folderPath, '').replace(/^\//, '')}</span><button onclick={() => togglePin(filePath)} class:active={pinnedFiles.includes(filePath)}>{pinnedFiles.includes(filePath) ? '✦ ' + t('workspace.unpin') : '✧ ' + t('workspace.pin')}</button></div>
       {/if}
       <div
-        class:reading-shell--with-echo={!compactEchoMode && knowledgeEchoExpanded && (knowledgeEchoLoading || knowledgeEchoes.length > 0)}
+        class:reading-shell--with-echo={showDesktopRightRail}
         class="reading-shell"
         style:--reader-font-size={typographyVars['--reader-font-size']}
         style:--reader-max-width={typographyVars['--reader-max-width']}
@@ -3157,7 +4022,7 @@
       >
         <div class="reading-article-column">
           {#key filePath}
-            {#if showSingleReadingGuide}
+            {#if showSingleReadingGuide && !showDiffBody}
               <aside class="single-reading-guide" aria-label={t('first_reading.title')}>
                 <span class="single-reading-guide__mark">✓</span>
                 <div><small>{t('first_reading.eyebrow')}</small><strong>{t('first_reading.title')}</strong><p>{t('first_reading.text')}</p></div>
@@ -3170,15 +4035,40 @@
                 </div>
               </aside>
             {/if}
-            {#if showFrontmatter && currentFrontmatter}
+            {#if reviewModeEnabled && currentDiff}
+              <ReadingDiffView
+                diff={currentDiff}
+                fileName={sourceName(filePath)}
+                diffOpen={showDiffBody}
+                onToggleDiff={toggleDiffView}
+                onMarkRead={markDiffAsRead}
+              />
+            {/if}
+            {#if showFrontmatter && currentFrontmatter && !showDiffBody}
               <DocumentMetaBar meta={currentFrontmatter} />
             {/if}
-            <div class="md-reader__markdown-content centered">
+            <div class="md-reader__markdown-content centered" class:reading-article--diff-hidden={showDiffBody}>
               {@html markdownHtml}
             </div>
           {/key}
         </div>
-        {#if !compactEchoMode && knowledgeEchoExpanded && (knowledgeEchoLoading || knowledgeEchoes.length > 0)}
+        {#if !compactEchoMode && activeRightRail === 'review'}
+          <ReviewPanel
+            bind:this={reviewPanelRef}
+            annotations={currentAnnotations}
+            compact={false}
+            activeAnnotationId={activeReviewAnnotationId}
+            {isMac}
+            {reducedMotion}
+            onSelect={jumpToAnnotation}
+            onUpdate={updateAnnotationComment}
+            onDelete={deleteAnnotation}
+            onClearAll={() => clearAnnotationsForCurrentDoc()}
+            onCopyPrompt={copyReviewPrompt}
+            onClose={() => reviewPanelOpen = false}
+            onEditingChange={(editing) => reviewPanelEditing = editing}
+          />
+        {:else if !compactEchoMode && activeRightRail === 'echo'}
           <aside class="knowledge-echo" aria-label={t('echo.title')}>
             <button bind:this={echoTrigger} class="knowledge-echo__toggle" onclick={collapseEchoSidebar} aria-controls="echo-sidebar-content" aria-expanded="true">
               <span class="knowledge-echo__symbol" aria-hidden="true">◌</span>
@@ -3194,6 +4084,40 @@
     {/if}
   </div>
 </div>
+
+{#if filePath && compactEchoMode && reviewModeEnabled && reviewPanelOpen && currentAnnotations.length > 0}
+  <ReviewPanel
+    bind:this={reviewPanelRef}
+    annotations={currentAnnotations}
+    compact={true}
+    activeAnnotationId={activeReviewAnnotationId}
+    {isMac}
+    {reducedMotion}
+    onSelect={jumpToAnnotation}
+    onUpdate={updateAnnotationComment}
+    onDelete={deleteAnnotation}
+    onClearAll={() => clearAnnotationsForCurrentDoc()}
+    onCopyPrompt={copyReviewPrompt}
+    onClose={() => reviewPanelOpen = false}
+    onEditingChange={(editing) => reviewPanelEditing = editing}
+  />
+{/if}
+
+<ReviewSelectionBar
+  bind:this={selectionBarRef}
+  mode={reviewModeEnabled && filePath && !showDiffBody ? selectionBarMode : 'hidden'}
+  left={selectionBarPos.left}
+  top={selectionBarPos.top}
+  lineStart={pendingSelection.lineStart}
+  lineEnd={pendingSelection.lineEnd}
+  quote={pendingSelection.quote}
+  quoteTruncated={pendingSelection.quoteTruncated}
+  {isMac}
+  {reducedMotion}
+  onOpenComposer={openSelectionComposer}
+  onSave={saveNewAnnotation}
+  onCancel={dismissSelectionBar}
+/>
 
 {#if filePath && compactEchoMode && knowledgeEchoExpanded && (knowledgeEchoLoading || knowledgeEchoes.length)}
   <dialog id="echo-peek" class="echo-peek" use:showEchoDialog onkeydown={handleSearchDialogKeys} oncancel={(event) => { event.preventDefault(); closeEchoPeek(); }} onclick={handleEchoBackdrop} aria-labelledby="echo-peek-title" aria-describedby="echo-peek-hint">
@@ -3274,7 +4198,7 @@
   </dialog>
 {/if}
 
-<button class="md-reader__btn floating-gear" class:floating-gear--hidden={drawerOpen} tabindex={drawerOpen ? -1 : 0} aria-hidden={drawerOpen} onclick={() => drawerOpen = !drawerOpen} aria-label={t('settings.title')}>
+<button class="md-reader__btn floating-gear" class:floating-gear--hidden={drawerOpen || (compactEchoMode && reviewModeEnabled && reviewPanelOpen && currentAnnotations.length > 0)} tabindex={drawerOpen || (compactEchoMode && reviewModeEnabled && reviewPanelOpen && currentAnnotations.length > 0) ? -1 : 0} aria-hidden={drawerOpen || (compactEchoMode && reviewModeEnabled && reviewPanelOpen && currentAnnotations.length > 0)} onclick={() => { drawerOpen = !drawerOpen; if (drawerOpen && compactEchoMode) reviewPanelOpen = false; }} aria-label={t('settings.title')}>
   <span>⚙</span>
 </button>
 
@@ -3421,6 +4345,7 @@
     </div>
     <label class="setting-switch"><span>{t('settings.toggle_sidebar')}</span><input type="checkbox" bind:checked={showSidebar} onchange={syncStore} /><i></i></label>
     <label class="setting-switch"><span>{t('settings.show_frontmatter')}</span><input type="checkbox" bind:checked={showFrontmatter} onchange={syncStore} /><i></i></label>
+    <label class="setting-switch"><span>{t('settings.review_mode')}</span><input type="checkbox" bind:checked={reviewModeEnabled} onchange={handleReviewModeToggle} /><i></i></label>
     <label class="setting-switch"><span>{t('echo.setting')}</span><input type="checkbox" bind:checked={knowledgeEchoEnabled} onchange={handleKnowledgeEchoToggle} /><i></i></label>
     {#if hiddenEchoCount > 0}
       <button class="workspace-close-button echo-reset-button" onclick={resetKnowledgeEchoes}>{t('echo.restore_hidden')}<span>{hiddenEchoCount}</span></button>
@@ -3923,8 +4848,60 @@
     .reading-shell--with-echo > .reading-article-column { min-width: 0; }
     .reading-shell--with-echo .md-reader__markdown-content { min-width: 0; max-width: none; margin: 0; padding-right: 36px; padding-left: 36px; }
     .reading-shell--with-echo :global(.doc-meta-wrap) { max-width: none; padding: 24px 36px 0; }
+    .reading-shell--with-echo :global(.review-diff-wrap) { max-width: none; padding: 20px 36px 0; }
     .reading-shell--with-echo .knowledge-echo { position: sticky; top: 76px; right: auto; bottom: auto; z-index: 4; width: 278px; max-height: calc(100vh - 100px); margin: 24px 0 70px; }
     .reading-shell--with-echo .knowledge-echo__body { max-height: calc(100vh - 164px); overflow-y: auto; }
+  }
+  .reading-toolbar__review,
+  .reading-toolbar__copy-review {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 30px;
+    padding: 0 10px;
+    border: 1px solid var(--color-border);
+    border-radius: 9px;
+    font: 600 12px/1 var(--font-family-body);
+    cursor: pointer;
+    white-space: nowrap;
+    transition: background .15s ease, border-color .15s ease, color .15s ease;
+  }
+  .reading-toolbar__review {
+    color: var(--color-text-primary);
+    background: color-mix(in srgb, var(--color-side-bg) 85%, var(--color-bg));
+  }
+  .reading-toolbar__review:hover,
+  .reading-toolbar__review--active {
+    border-color: var(--color-primary);
+    color: var(--color-primary);
+    background: var(--color-primary-alpha-10);
+  }
+  .reading-toolbar__review small {
+    min-width: 17px;
+    height: 17px;
+    padding: 0 5px;
+    border-radius: 999px;
+    color: var(--color-on-primary);
+    background: var(--color-primary);
+    font: 700 10.5px/17px var(--font-family-code);
+    text-align: center;
+  }
+  .reading-toolbar__copy-review {
+    border-color: var(--color-primary);
+    color: var(--color-on-primary);
+    background: var(--color-primary);
+  }
+  .reading-toolbar__copy-review:hover {
+    background: var(--color-primary--hover);
+  }
+  .reading-toolbar__copy-review small {
+    font: 600 11px/1 var(--font-family-code);
+    opacity: 0.9;
+  }
+  @media (max-width: 700px) {
+    .reading-toolbar__review-label { display: none; }
+    .reading-toolbar__review,
+    .reading-toolbar__copy-review { padding: 0 8px; }
   }
   .reading-progress { position: fixed; top: 0; left: var(--side-width, 0); z-index: 110; width: var(--progress); height: 2px; background: var(--color-primary); box-shadow: 0 0 12px color-mix(in srgb, var(--color-primary) 65%, transparent); transition: width .18s linear; }
   .app-toast { position: fixed; bottom: 28px; left: 50%; z-index: 140; display: flex; align-items: center; gap: 8px; padding: 10px 14px; border: 1px solid color-mix(in srgb, var(--color-primary) 28%, var(--color-border)); border-radius: 11px; color: var(--color-text-primary); background: color-mix(in srgb, var(--color-side-bg) 95%, transparent); box-shadow: 0 14px 32px color-mix(in srgb, var(--color-text-primary) 18%, transparent); font-size: 12px; transform: translateX(-50%); animation: toastIn .25s cubic-bezier(.2,.8,.2,1); backdrop-filter: blur(18px); }
