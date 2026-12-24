@@ -4,7 +4,7 @@
   <p><strong>一个专注、本地优先的跨平台 Markdown 阅读器与知识空间。</strong></p>
   <p><a href="./README.md">English</a> · <strong>简体中文</strong></p>
   <p><a href="https://insight4core.github.io/markdown_reader/zh-cn/">官方网站</a> · <a href="https://github.com/Insight4Core/markdown_reader/releases/latest">下载</a></p>
-  <p><a href="./docs/RELEASE_NOTES_v0.12.0.md">查看 0.12.0 更新说明</a></p>
+  <p><a href="./docs/RELEASE_NOTES_v0.12.1.md">查看 0.12.1 更新说明</a></p>
 </div>
 
 ## 为什么做知返
