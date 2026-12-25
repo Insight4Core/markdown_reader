@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="description" content="Review AI-generated plan.md and spec.md files from Claude Code, Cursor, or Codex locally. Add inline notes without dirtying Git, copy structured prompts in one click, and inspect live Unified Diffs." />
+    <meta name="robots" content="index,follow,max-image-preview:large" />
+    <meta property="og:type" content="article" />
+    <meta property="og:site_name" content="Pyrus" />
+    <meta property="og:title" content="How to Review Claude Code &amp; Cursor plan.md Files Locally (Zero Dirty Git)" />
+    <meta property="og:description" content="A 4-step local workflow to read, annotate, send structured line-number feedback to AI coding agents, and verify edits with live reload Unified Diff." />
+    <meta property="og:url" content="https://insight4core.github.io/markdown_reader/en/review-ai-markdown-plans/" />
+    <meta property="og:image" content="https://insight4core.github.io/markdown_reader/screenshots/reading-demo-current-en.jpg" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <link rel="canonical" href="https://insight4core.github.io/markdown_reader/en/review-ai-markdown-plans/" />
+    <link rel="alternate" hreflang="en" href="https://insight4core.github.io/markdown_reader/en/review-ai-markdown-plans/" />
+    <link rel="stylesheet" href="../../assets/site.css" />
+    <link rel="icon" href="../../favicon.svg" type="image/svg+xml" />
+    <title>How to Review Claude Code &amp; Cursor plan.md Files Locally — Pyrus</title>
+    <script type="application/ld+json">
+      {"@context":"https://schema.org","@graph":[{"@type":"Article","headline":"How to Review Claude Code & Cursor plan.md Files Locally (Zero Dirty Git)","description":"A local-first 4-step workflow for reviewing AI-generated Markdown plans and specs with non-invasive inline annotations, structured agent prompt copy, and live reload Unified Diff.","datePublished":"2026-12-25","dateModified":"2026-12-25","author":{"@type":"Organization","name":"Insight4Core"},"publisher":{"@type":"Organization","name":"Pyrus"},"mainEntityOfPage":"https://insight4core.github.io/markdown_reader/en/review-ai-markdown-plans/","inLanguage":"en"},{"@type":"HowTo","name":"How to review AI-generated Markdown plans without dirtying Git","step":[{"@type":"HowToStep","name":"Open the plan.md file in place","text":"Open or drag the AI-generated .md file from your repository into Pyrus v0.13.0 without importing or creating a vault."},{"@type":"HowToStep","name":"Drag-select passages to leave inline notes","text":"Highlight any passage in the rendered document and click + Add note. Pyrus captures exact 1-based physical line numbers and stores notes in local app data without modifying the Markdown file."},{"@type":"HowToStep","name":"Copy structured feedback for your AI agent","text":"Press Opt+Cmd+C on macOS or Ctrl+Alt+C on Windows and Linux to copy a line-sorted Markdown checklist with workspace-relative paths and paste it into Claude Code, Cursor, or Codex."},{"@type":"HowToStep","name":"Verify edits with live reload Reading Diff","text":"When the agent saves changes on disk, click View changes in the update banner to inspect a source-level Unified Diff and confirm your notes re-anchored accurately."}]},{"@type":"FAQPage","mainEntity":[{"@type":"Question","name":"Does annotating a plan.md file in Pyrus modify the Markdown file or dirty Git?","acceptedAnswer":{"@type":"Answer","text":"No. Pyrus stores review annotations in its own local app data directory (review-annotations.dat, 200-file LRU) and never writes comments or sidecar files into your repository."}},{"@type":"Question","name":"How does Pyrus handle atomic saves from Claude Code, Cursor, or Vim?","acceptedAnswer":{"@type":"Answer","text":"Pyrus watches the active file's immediate parent directory non-recursively with 150ms debounce and focus reconciliation, so write-temp-and-rename atomic saves reliably trigger live reload and cumulative Reading Diff."}},{"@type":"Question","name":"What happens to existing review notes after the AI edits the file?","acceptedAnswer":{"@type":"Answer","text":"Pyrus automatically re-anchors unchanged notes to their shifted line numbers. If the agent rewrote or deleted a quoted passage, the note is preserved and marked as Original text changed so misleading line numbers are not sent back."}},{"@type":"Question","name":"Can I turn off document review if I only want a quiet Markdown reader?","acceptedAnswer":{"@type":"Answer","text":"Yes. When a file has no notes and no external edits, the reading chrome stays completely unchanged. You can also turn off Enable document review in Preferences at any time."}}]}]}
+    </script>
+  </head>
+  <body>
+    <header class="shell nav">
+      <a class="brand" href="../" aria-label="Pyrus home"><span class="brand-mark">✦</span><span>Pyrus</span></a>
+      <nav class="nav-links" aria-label="Article navigation"><a href="#loop">4-step loop</a><a href="#prompt-format">Prompt format</a><a href="#reading-diff">Live Diff</a><a href="#faq">FAQ</a><a class="language-link" href="../open-md-file-windows/">Windows guide</a></nav>
+    </header>
+    <main class="shell">
+      <header class="article-hero article-hero--quick">
+        <p class="eyebrow">AI DOCUMENT REVIEW WORKBENCH · v0.13.0</p>
+        <h1>How to review Claude Code &amp; Cursor <code>plan.md</code> files locally</h1>
+        <p class="lead">AI coding agents now write 200-line plans, specs, and design docs before touching code. Read them in a clean local viewer, leave inline notes without dirtying Git, copy structured feedback in one shortcut, and verify every edit with live Unified Diff.</p>
+        <div class="article-meta"><span>6 minute read</span><span>·</span><time datetime="2026-12-25">Published December 25, 2026</time></div>
+      </header>
+
+      <div class="article-layout">
+        <article class="prose">
+          <section class="quick-answer" id="quick-answer">
+            <h2 class="quick-answer__title">The 4-step local review loop</h2>
+            <ul class="answer-routes">
+              <li><a href="#step-annotate"><strong>1. Drag-select to annotate</strong><span>Captures exact 1-based physical line numbers—zero edits to your .md file.</span><span class="answer-routes__action">See how annotations work →</span></a></li>
+              <li><a href="#prompt-format"><strong>2. Copy structured prompt</strong><span>Press <strong>Opt+Cmd+C</strong> or <strong>Ctrl+Alt+C</strong> to paste straight into your agent.</span><span class="answer-routes__action">Inspect output format →</span></a></li>
+              <li><a href="#reading-diff"><strong>3. Verify edits with live Diff</strong><span>Auto-reloads on atomic saves with a cumulative <code>+N / -M</code> Unified Diff.</span><span class="answer-routes__action">See Reading Diff →</span></a></li>
+            </ul>
+            <p class="quick-answer__editor">Pure static reader? When there are no notes and no external edits, the UI stays 100% quiet—and you can disable review completely in Preferences.</p>
+          </section>
+
+          <h2 id="why">Why reviewing agent plans in a terminal or IDE breaks flow</h2>
+          <p>When working in Plan Mode or Spec-Driven Development with Claude Code, Cursor, or Codex, Markdown becomes the working protocol between you and the agent. Three small frictions slow down almost every review round:</p>
+          <ul>
+            <li><strong>Long docs are hard to scan in a terminal:</strong> wrapped tables, raw <code>##</code> markers, and unrendered Mermaid blocks make it easy to miss flawed assumptions.</li>
+            <li><strong>Translating comments back into chat is error-prone:</strong> typing <em>“in section 2.3, change the second bullet about token TTL...”</em> breaks reading flow and risks ambiguity.</li>
+            <li><strong>Verifying the rewrite takes guesswork:</strong> after the agent updates <code>plan.md</code>, it is hard to tell at a glance whether it only changed what you asked for—or silently altered YAML Frontmatter and neighboring requirements.</li>
+          </ul>
+
+          <h2 id="loop">The 4-step workflow in Pyrus v0.13.0</h2>
+          <h3 id="step-open">Step 1: Open the file in place—no vault, no migration</h3>
+          <p>Drop any <code>.md</code>, <code>.markdown</code>, or <code>.mdx</code> file from your repository directly onto Pyrus, or open your project's <code>specs/</code> folder as a reading space. You get clean typography across 5 themes, a YAML Frontmatter bar, <code>Cmd/Ctrl+F</code> in-page find, reading tabs, and a zoomable lightbox for images and Mermaid diagrams.</p>
+
+          <h3 id="step-annotate">Step 2: Leave non-invasive inline notes (zero dirty Git)</h3>
+          <p>Drag-select any sentence or block and click <strong>+ Add note</strong> (press <strong>Cmd/Ctrl+Enter</strong> to save, <strong>Esc</strong> to cancel). Under the hood:</p>
+          <ul>
+            <li><strong>Zero dirty Git:</strong> annotations are saved strictly in Pyrus's own local app data (<code>review-annotations.dat</code>, 200-file LRU)—never written into your Markdown file or repository directory.</li>
+            <li><strong>Exact physical line numbers:</strong> captures 1-based source line ranges including YAML Frontmatter and Mermaid blocks, while stripping hidden KaTeX MathML and code-copy button text from the quote.</li>
+            <li><strong>Zero DOM clutter:</strong> annotated blocks display a subtle accent line and count badge in the left gutter with no <code>&lt;mark&gt;</code> text-node mutation, keeping <code>Cmd/Ctrl+F</code> search, rich-text copy, and PDF export clean.</li>
+          </ul>
+
+          <h3 id="prompt-format">Step 3: Copy structured AI review feedback in one keystroke</h3>
+          <p>Press <strong>Opt+Cmd+C</strong> (macOS) or <strong>Ctrl+Alt+C</strong> (Windows / Linux), or click <strong>Copy review (N)</strong>. Pyrus sorts annotations by line number, resolves workspace-relative paths inside your primary folder, and copies a deterministic Markdown checklist to your clipboard:</p>
+          <pre tabindex="0" aria-label="Example structured AI review prompt copied from Pyrus"><code>Please address the following comments on `specs/auth/plan.md`:
+
+1. **Lines 24–27**
+   &gt; Access tokens expire after 30 days and are stored in localStorage.
+   Reduce access token TTL to 15 minutes and keep refresh tokens in an HttpOnly cookie.
+
+2. **Line 58**
+   &gt; Retry failed webhooks up to 10 times with a 1-second delay.
+   Switch to exponential backoff with jitter and add a dead-letter queue after 5 attempts.</code></pre>
+          <p>A non-blocking 5-second toast confirms the copy (with an optional <strong>Clear this round</strong> action and 5-second undo), so nothing interrupts you from switching back to your terminal and pressing <code>Cmd/Ctrl+V</code>.</p>
+
+          <h3 id="reading-diff">Step 4: Verify agent edits with live reload Reading Diff</h3>
+          <p>Coding agents and editors frequently save via atomic <code>write temp + rename</code>, which breaks naive single-file watchers. Pyrus watches the active file's immediate parent directory non-recursively (<code>recursive: false</code>) with 150ms debounce and window-focus reconciliation.</p>
+          <p>When the file updates on disk, Pyrus refreshes automatically and displays a cumulative banner at the top of the reading pane:</p>
+          <blockquote><strong>File updated: +14 / -6 lines · View changes · Mark as read</strong></blockquote>
+          <ul>
+            <li>Click <strong>View changes</strong> to inspect a read-only, source-level <strong>Unified Diff</strong> with dual line numbers, 3-line context, expandable collapsed spans, and full YAML Frontmatter visibility (gracefully degrading for very large files over 4,000 combined lines).</li>
+            <li><strong>Automatic re-anchoring:</strong> unchanged notes shift automatically to their updated line numbers. If the agent rewrote or deleted a quoted passage, Pyrus preserves your note and marks it <strong>Original text changed</strong> so stale line numbers are never sent back.</li>
+            <li>Click <strong>Mark as read</strong> to advance the comparison baseline. Copying text or pressing <code>Cmd/Ctrl+P</code> to export PDF always outputs clean latest document text, even while Diff view is open.</li>
+          </ul>
+
+          <h2 id="faq">Frequently asked questions</h2>
+          <div class="faq-list">
+            <details><summary>Does annotating a plan.md file in Pyrus modify the Markdown file or dirty Git?</summary><p>No. Pyrus stores review annotations in its own local app data directory (<code>review-annotations.dat</code>, 200-file LRU) and never writes comments or sidecar files into your repository.</p></details>
+            <details><summary>How does Pyrus handle atomic saves from Claude Code, Cursor, or Vim?</summary><p>Pyrus watches the active file's immediate parent directory non-recursively with 150ms debounce and focus reconciliation, so <code>write temp + rename</code> atomic saves reliably trigger live reload and cumulative Reading Diff.</p></details>
+            <details><summary>What happens to existing review notes after the AI edits the file?</summary><p>Pyrus automatically re-anchors unchanged notes to their shifted line numbers. If the agent rewrote or deleted a quoted passage, the note is preserved and marked as <strong>Original text changed</strong> so misleading line numbers are not sent back.</p></details>
+            <details><summary>Can I turn off document review if I only want a quiet Markdown reader?</summary><p>Yes. When a file has no notes and no external edits, the reading chrome stays completely unchanged. You can also turn off <strong>Enable document review (annotations &amp; change diff)</strong> in Preferences at any time.</p></details>
+            <details><summary>Does Pyrus require an account, cloud sync, or an API key?</summary><p>No. Pyrus is completely local-first, MIT-licensed, and makes no LLM API calls—you copy your review straight into whichever agent or editor you already use.</p></details>
+          </div>
+
+          <section class="article-cta">
+            <h2>Read with care. Review without dirtying Git.</h2>
+            <p>Pyrus is a free, open-source (MIT) Markdown reader and local AI document review workbench built with Tauri 2, Rust, and Svelte 5 for Windows, macOS, and Linux.</p>
+            <a class="button button--primary" href="https://github.com/Insight4Core/markdown_reader/releases/latest">Download Pyrus v0.13.0 — free</a>
+            <p class="download-alternative"><a class="inline-link" href="https://github.com/Insight4Core/markdown_reader">View source code &amp; release notes on GitHub</a></p>
+          </section>
+        </article>
+        <aside class="article-aside">
+          <p>IN THIS GUIDE</p>
+          <a href="#quick-answer">4-step summary</a><a href="#why">Why terminal review breaks</a><a href="#step-open">Open in place</a><a href="#step-annotate">Inline notes (zero dirty Git)</a><a href="#prompt-format">AI prompt format</a><a href="#reading-diff">Live Reading Diff</a><a href="#faq">Questions</a><a href="../open-md-file-windows/">Open .md on Windows →</a><a href="../open-md-file-mac/">Open .md on macOS →</a>
+        </aside>
+      </div>
+    </main>
+    <footer class="shell footer"><span>© <span data-year>2026</span> Insight4Core</span><span><a href="../markdown-folder-knowledge-base/">Read a Markdown folder</a> · <a href="../">Back to Pyrus</a></span></footer>
+    <script src="../../assets/site.js" defer></script>
+  </body>
+</html>
