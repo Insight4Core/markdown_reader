@@ -10,7 +10,7 @@
     <meta property="og:title" content="How to Review Claude Code &amp; Cursor plan.md Files Locally (Zero Dirty Git)" />
     <meta property="og:description" content="A 4-step local workflow to read, annotate, send structured line-number feedback to AI coding agents, and verify edits with live reload Unified Diff." />
     <meta property="og:url" content="https://insight4core.github.io/markdown_reader/en/review-ai-markdown-plans/" />
-    <meta property="og:image" content="https://insight4core.github.io/markdown_reader/screenshots/reading-demo-current-en.jpg" />
+    <meta property="og:image" content="https://insight4core.github.io/markdown_reader/screenshots/review-annotations-en.png" />
     <meta name="twitter:card" content="summary_large_image" />
     <link rel="canonical" href="https://insight4core.github.io/markdown_reader/en/review-ai-markdown-plans/" />
     <link rel="alternate" hreflang="en" href="https://insight4core.github.io/markdown_reader/en/review-ai-markdown-plans/" />
@@ -60,6 +60,7 @@
 
           <h3 id="step-annotate">Step 2: Leave non-invasive inline notes (zero dirty Git)</h3>
           <p>Drag-select any sentence or block and click <strong>+ Add note</strong> (press <strong>Cmd/Ctrl+Enter</strong> to save, <strong>Esc</strong> to cancel). Under the hood:</p>
+          <figure class="article-figure"><img src="../../screenshots/review-annotations-en.png" width="1440" height="880" alt="Pyrus v0.13.0 inline review note composer showing physical line number L22, left gutter badge on line L14, and the docked Review notes panel with Copy review button" loading="lazy" /><figcaption>Real Pyrus v0.13.0 UI: drag-select text to drop an inline note with exact physical line numbers while the Review notes panel stays docked on the right—zero edits to your <code>.md</code> file.</figcaption></figure>
           <ul>
             <li><strong>Zero dirty Git:</strong> annotations are saved strictly in Pyrus's own local app data (<code>review-annotations.dat</code>, 200-file LRU)—never written into your Markdown file or repository directory.</li>
             <li><strong>Exact physical line numbers:</strong> captures 1-based source line ranges including YAML Frontmatter and Mermaid blocks, while stripping hidden KaTeX MathML and code-copy button text from the quote.</li>
@@ -83,6 +84,7 @@
           <p>Coding agents and editors frequently save via atomic <code>write temp + rename</code>, which breaks naive single-file watchers. Pyrus watches the active file's immediate parent directory non-recursively (<code>recursive: false</code>) with 150ms debounce and window-focus reconciliation.</p>
           <p>When the file updates on disk, Pyrus refreshes automatically and displays a cumulative banner at the top of the reading pane:</p>
           <blockquote><strong>File updated: +14 / -6 lines · View changes · Mark as read</strong></blockquote>
+          <figure class="article-figure"><img src="../../screenshots/reading-diff-en.png" width="1440" height="880" alt="Pyrus v0.13.0 live reload source-level Unified Diff view showing red and green line changes including YAML Frontmatter, plus automatic Original text changed flags in the right panel" loading="lazy" /><figcaption>Real Pyrus v0.13.0 Reading Diff: cumulative <code>+8 / -8 lines</code> banner, dual-column source Unified Diff including YAML Frontmatter, and automatic <em>Original text changed</em> flags on rewritten passages.</figcaption></figure>
           <ul>
             <li>Click <strong>View changes</strong> to inspect a read-only, source-level <strong>Unified Diff</strong> with dual line numbers, 3-line context, expandable collapsed spans, and full YAML Frontmatter visibility (gracefully degrading for very large files over 4,000 combined lines).</li>
             <li><strong>Automatic re-anchoring:</strong> unchanged notes shift automatically to their updated line numbers. If the agent rewrote or deleted a quoted passage, Pyrus preserves your note and marks it <strong>Original text changed</strong> so stale line numbers are never sent back.</li>
